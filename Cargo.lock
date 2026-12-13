@@ -4075,6 +4075,7 @@ dependencies = [
  "filmcraft-isobmff",
  "filmcraft-matroska",
  "filmcraft-media",
+ "filmcraft-osmo360",
  "filmcraft-testkit",
  "filmcraft-time",
  "image",
@@ -4358,6 +4359,10 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "filmcraft-osmo360"
+version = "0.21.1"
 
 [[package]]
 name = "filmcraft-platform"

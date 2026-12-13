@@ -903,7 +903,8 @@ impl MediaPool {
                 {
                     (developed, OfflineChange::Clear)
                 }
-                MediaRef::File { path } => match self.follow_media(path).and_then(|file| self.open_media_file(m, &file, &it.name, services).map(|s| (file, s))) {
+                MediaRef::File { path } => match self.follow_media(path).and_then(|file| self.open_media_file(m, &file, &it.name, services).map(|s| (file, s)))
+                {
                     Ok((file, s)) => {
                         let (source, state, offline) = self.unsupported_as_slate(item, path, with_item_raw_settings(s, m, path));
                         // A part of a spanned recording whose join this pass declined while
@@ -1034,7 +1035,7 @@ impl MediaPool {
             filmcraft_media::reader::open_reader_within(&file_name(p), r, &filmcraft_codecs::reader_openers(), &openers, 0)
         };
         // a part of a spanned recording: the job reads the whole recording, as the monitors do
-        let src = match crate::spanned::open_spanned(&file, services, &own_one) {
+        let src = match crate::spanned::open_spanned(&file, services, own_one) {
             Some(s) => s,
             None => own_one(&file).ok()?,
         };

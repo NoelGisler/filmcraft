@@ -46,6 +46,7 @@ only). "Tested" names the evidence.
 | DCP | write (Wraptor) | no | no | — | 0% |
 | APV raw / Y4M | — | yes | APV in MOV | — | ahead |
 | Insta360 INSV (`.insv`) | via the Insta360 Reframe plugin | yes (MP4 + trailer, dual fisheye stitched to equirect, spanned multi-part clips joined; the camera's `LRV_…_.lrv` proxies attach automatically) | no | synthetic + real-footage tests | 85% (no gyro / flow seam) |
+| DJI Osmo 360 OSV (`.OSV`) | via the vendor's own app | yes (MP4 with two fisheye tracks, stitched to equirect with the calibration from the camera's metadata track; the `.LRF` proxy beside it attaches automatically and plays stitched) | no | unit + real-footage tests | 75% (no horizon levelling from the gyro, single-file recordings only) |
 | Ogg (Opus / Vorbis) | — | yes | no | granule-seek tests | ahead |
 | Camera folder structures (XDCAM, P2, AVCHD, Canon XF, RED) | Media Browser reads them | AVCHD files yes; spanned clips and metadata no | — | — | 30% |
 

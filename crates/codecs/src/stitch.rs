@@ -763,26 +763,28 @@ fn bake_plane(lens: &FisheyeLens, r: &[[f64; 3]; 3], base: [f64; 3], g: PlaneGeo
             let (px, py, pz) = (px / pnrm, py / pnrm, pz / pnrm);
             if owns > 0.0
                 && let Some((sx, sy)) = lens.project(px, py, pz)
+                && sx >= 0.0
+                && sx < lim
+                && sy >= 0.0
+                && sy < lim
+                && (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy) < edge2
             {
-                if sx >= 0.0 && sx < lim && sy >= 0.0 && sy < lim && (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy) < edge2 {
-                    // circle luma coordinates → this plane's coordinates, then a packed
-                    // bilinear sample (top-left index + 8.8 weights + neighbour steps)
-                    let (fxp, fyp) = ((sx - q * 0.5 + 0.5) / q, (sy - sq * 0.5 + 0.5) / sq);
-                    let (x0, y0) = (fxp.floor().max(0.0) as usize, fyp.floor().max(0.0) as usize);
-                    let (x0, y0) = (x0.min(sw - 1), y0.min(sh - 1));
-                    let (tx, ty) = ((fxp - x0 as f64).clamp(0.0, 1.0), (fyp - y0 as f64).clamp(0.0, 1.0));
-                    let (dx, dy) = (if x0 < sw - 1 { 1 } else { 0 }, if y0 < sh - 1 { 1 } else { 0 });
-                    let (i, g) = pack(y0 * sw + x0, (tx * 256.0).round() as u32, (ty * 256.0).round() as u32, dx, dy);
-                    idx[at] = i;
-                    wgt[at] = g;
-                    w[at] = (owns * 255.0).round() as u8;
-                }
+                // circle luma coordinates → this plane's coordinates, then a packed
+                // bilinear sample (top-left index + 8.8 weights + neighbour steps)
+                let (fxp, fyp) = ((sx - q * 0.5 + 0.5) / q, (sy - sq * 0.5 + 0.5) / sq);
+                let (x0, y0) = (fxp.floor().max(0.0) as usize, fyp.floor().max(0.0) as usize);
+                let (x0, y0) = (x0.min(sw - 1), y0.min(sh - 1));
+                let (tx, ty) = ((fxp - x0 as f64).clamp(0.0, 1.0), (fyp - y0 as f64).clamp(0.0, 1.0));
+                let (dx, dy) = (if x0 < sw - 1 { 1 } else { 0 }, if y0 < sh - 1 { 1 } else { 0 });
+                let (i, g) = pack(y0 * sw + x0, (tx * 256.0).round() as u32, (ty * 256.0).round() as u32, dx, dy);
+                idx[at] = i;
+                wgt[at] = g;
+                w[at] = (owns * 255.0).round() as u8;
             }
         }
     }
     Some(PlaneMap { idx, wgt, w, pw, ph, sw, sh })
 }
-
 
 /// The three 8-bit planes of a decoded frame: borrowed when the frame already holds them
 /// (YUV8, the common case: no copy of ~25 MB per stitched frame), converted otherwise.
@@ -3374,7 +3376,7 @@ mod tests {
         let b = Band { x0: 0, x1: bw, front_rises: true };
         let path = seam(&f, &r, &m, &b, bw, h);
         // The path must sit outside the disagreeing bar (28..44) for most rows.
-        let outside = path.iter().filter(|&&p| p < 28.0 || p > 44.0).count();
+        let outside = path.iter().filter(|&&p| !(28.0..=44.0).contains(&p)).count();
         assert!(outside > h * 3 / 4, "the seam routes around the object: {path:?}");
     }
 
@@ -3725,7 +3727,10 @@ mod tests {
         let c = 64usize;
         let (w, h) = (128usize, 64usize);
         let s = Stitch::bake(
-            &[lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36).posed(0), lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36 + std::f64::consts::PI).posed(1)],
+            &[
+                lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36).posed(0),
+                lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36 + std::f64::consts::PI).posed(1),
+            ],
             c as u32,
             w,
             h,

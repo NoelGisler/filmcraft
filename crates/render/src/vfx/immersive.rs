@@ -26,6 +26,8 @@ const INSTA360_SHAPES: &[Option<(u32, u32)>] = &[
     Some((2160, 3840)),
     Some((2160, 2160)),
     Some((3840, 1634)),
+    // Sequence Frame: the view fills the sequence frame, whatever aspect it has
+    None,
 ];
 
 #[inline]

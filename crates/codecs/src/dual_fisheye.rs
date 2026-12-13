@@ -19,10 +19,10 @@ use filmcraft_frame::{AudioBuffer, Chroma, PixelData, Region, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
 use filmcraft_time::Tick;
 
+use crate::CodecError;
 use crate::gop::GopCache;
 use crate::mp4::{Mp4Source, Mp4Video};
 use crate::stitch::{self, FisheyeLens, Stitch};
-use crate::CodecError;
 
 /// How a dual-track file's two lens circles are presented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

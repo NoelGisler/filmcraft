@@ -1772,6 +1772,8 @@ fn a_masked_auto_reframe_keeps_the_subject_in_the_part_of_the_layer_that_shows()
     crate::effects::apply(&mut img, &masked_reframe(), &FxCtx { seconds: 0.5, env: Some(&env), ..cx() });
     let shown = (0..26).flat_map(|y| (35..125).map(move |x| (x, y))).filter(|&(x, y)| img.get(x, y)[0] > 0.5).count();
     assert!(shown > 0, "the disc is out of the rows that show");
+}
+
 /// An environment whose media supplies no analysis frame — an adjustment layer's, whose "media"
 /// is the very composite it draws onto, or a clip that will not decode — keeps Auto Reframe's
 /// subject fallback: the current picture's saliency, exactly as when no environment existed,

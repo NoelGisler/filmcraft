@@ -22,14 +22,14 @@ use std::sync::Arc;
 
 use filmcraft_media::{MediaError, SharedSource};
 
-use crate::dual_fisheye::{CirclePairFisheye, DualTrackFisheye, FrontHalf};
-use crate::mp4::Mp4Source;
-use crate::stitch::{self, FisheyeLens, FisheyeProjection};
-use crate::{CodecError, Src};
 #[cfg(test)]
 use crate::dual_fisheye::{BakeKey, hstack, stitch_pair};
+use crate::dual_fisheye::{CirclePairFisheye, DualTrackFisheye, FrontHalf};
+use crate::mp4::Mp4Source;
 #[cfg(test)]
 use crate::stitch::Stitch;
+use crate::stitch::{self, FisheyeLens, FisheyeProjection};
+use crate::{CodecError, Src};
 #[cfg(test)]
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 #[cfg(test)]

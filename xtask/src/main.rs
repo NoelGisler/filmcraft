@@ -38,6 +38,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("bitstream", 0),
     ("isobmff", 0),
     ("insta360", 0),
+    ("osmo360", 0),
     ("matroska", 0),
     ("cfb", 0),
     ("riff", 0),
