@@ -28,7 +28,9 @@ The first sample of the first `djmd` track is a protobuf. The fields this crate 
 | `2.6.1`, `2.6.2` | the two lenses' calibration, in the order of the video tracks |
 
 Each lens message holds `f32` fields: `1` `2` focal lengths, `3` `4` principal point, `5`–`8`
-the four coefficients of an equidistant (Kannala–Brandt) fisheye, `10` `11` the image size
+the four coefficients of an equidistant fisheye's distortion (the angle `θ` from the axis
+lands at radius `θ + k1 θ² + k2 θ³ + k3 θ⁴ + k4 θ⁵`; the Kannala–Brandt reading, odd powers
+only, folds back at 91° and puts the two lenses out of line), `10` `11` the image size
 the calibration is in, and in `28` the lens's orientation as a unit quaternion `x y z w`
 (the rotation from the lens frame, x right, y down, z along the axis, to the camera body).
 Other fields (device identity, recording settings, per-frame data, further lens profiles)

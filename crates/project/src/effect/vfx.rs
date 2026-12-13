@@ -245,7 +245,9 @@ pub(super) fn reframes() -> Vec<EffectDef> {
             // and `distortion`), never read back at render time - keyframes here
             // would be wiped by the next edit, so the parameter is not animatable.
             fixed(fs("frame_range", "Frame Range", 76.0, (0.0, 100.0), (0.0, 100.0), "", 0)),
-            fs("pan", "Pan", 0.0, (-180.0, 180.0), (-180.0, 180.0), "°", 1),
+            // The sphere has no left or right end: Pan keeps turning past a full turn, so a
+            // keyframe from 170° to 190° glides 20° across the back instead of 340° the other way.
+            fs("pan", "Pan", 0.0, (-36_000.0, 36_000.0), (-180.0, 180.0), "°", 1),
             fs("tilt", "Tilt", 0.0, (-90.0, 90.0), (-90.0, 90.0), "°", 1),
             fs("roll", "Roll", 0.0, (-180.0, 180.0), (-180.0, 180.0), "°", 1),
             fs("fov", "FOV Control", 88.0, (20.0, 150.0), (20.0, 150.0), "°", 1),

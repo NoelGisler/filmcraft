@@ -940,6 +940,13 @@ fn insta360_reframe_cuts_views_from_the_sphere() {
     assert_ne!(o.get(1000, 600), [0.0, 0.0, 0.0, 1.0].as_slice(), "the window shows the view");
     assert_ne!(o.get(1955, 600), [0.0, 0.0, 0.0, 1.0].as_slice(), "right of centre, inside the window");
     assert_eq!(o.get(1990, 600), [0.0, 0.0, 0.0, 1.0].as_slice(), "the window ends at its width");
+    // The sphere has no end: a whole turn further on (past the slider's ±180) is the same view.
+    let mut once = inst("vr_insta360_reframe");
+    setf(&mut once, "pan", -150.0);
+    let mut again = inst("vr_insta360_reframe");
+    setf(&mut again, "pan", 210.0);
+    let (o, p) = (run("vr_insta360_reframe", &once, &eq, &cx()), run("vr_insta360_reframe", &again, &eq, &cx()));
+    assert!(o.px.iter().zip(&p.px).all(|(a, b)| (a - b).abs() < 1e-4), "pan 210 shows what pan -150 shows");
     // Hostile parameters stay finite.
     let mut h = inst("vr_insta360_reframe");
     for k in ["fov", "distortion", "frame_range"] {

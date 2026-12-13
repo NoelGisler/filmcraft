@@ -460,7 +460,7 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             // Control, in either of its Projection modes; it aims with Pan/Tilt and Roll.
             let deg = fix(fv(e, "fov", cx) as f64, 88.0).clamp(1.0, 179.0);
             let (yaw, pitch, roll) = (
-                fix(fv(e, "pan", cx) as f64, 0.0).clamp(-360.0, 360.0),
+                fix(fv(e, "pan", cx) as f64, 0.0).rem_euclid(360.0),
                 fix(fv(e, "tilt", cx) as f64, 0.0).clamp(-90.0, 90.0),
                 fix(fv(e, "roll", cx) as f64, 0.0),
             );

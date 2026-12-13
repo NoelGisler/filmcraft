@@ -28,7 +28,7 @@ pub struct Meta {
     pub lenses: Option<[Lens; 2]>,
 }
 
-/// One lens's factory calibration: an equidistant (Kannala–Brandt) fisheye in pixels of a
+/// One lens's factory calibration: an equidistant fisheye with polynomial distortion in pixels of a
 /// `width` × `height` image, oriented by `orientation`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lens {
@@ -36,7 +36,9 @@ pub struct Lens {
     pub fy: f64,
     pub cx: f64,
     pub cy: f64,
-    /// The angle `θ` from the axis lands at radius `θ (1 + k[0] θ² + k[1] θ⁴ + k[2] θ⁶ + k[3] θ⁸)`.
+    /// The angle `θ` from the axis lands at radius `θ + k[0] θ² + k[1] θ³ + k[2] θ⁴ + k[3] θ⁵`
+    /// (every power: read as Kannala–Brandt's odd powers the radius folds back at 91°, short of
+    /// the circle's edge).
     pub k: [f64; 4],
     /// The image size the calibration is in.
     pub width: f64,

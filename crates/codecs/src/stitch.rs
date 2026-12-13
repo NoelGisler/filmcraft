@@ -11,7 +11,7 @@
 //!   normalised point is distorted with the Brown coefficients before the intrinsics map it
 //!   to the circle (Insta360).
 //! - [`FisheyeProjection::Equidistant`]: the ray's angle `θ` from the lens axis maps to
-//!   the radius `θ (1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸)` (Osmo 360).
+//!   the radius `θ + k1 θ² + k2 θ³ + k3 θ⁴ + k4 θ⁵` (Osmo 360).
 //!
 //! With the factory calibration the projection is exact — unlike ffmpeg's `dfisheye`,
 //! which assumes a tangent 180° hemisphere and misprojects the overlap band where both
@@ -196,7 +196,10 @@ pub enum FisheyeProjection {
     /// to `k3` and tangential `p1`, `p2` Brown distortion.
     Unified { xi: f64, k1: f64, k2: f64, k3: f64, p1: f64, p2: f64 },
     /// The equidistant model with polynomial distortion of the angle from the axis: radius
-    /// `θ (1 + k[0] θ² + k[1] θ⁴ + k[2] θ⁶ + k[3] θ⁸)`.
+    /// `θ + k[0] θ² + k[1] θ³ + k[2] θ⁴ + k[3] θ⁵`, every power rather than Kannala–Brandt's
+    /// odd ones. The Osmo 360's coefficients only fit this way: read as Kannala–Brandt the
+    /// radius stops growing at 91° and folds back, short of the picture that reaches its
+    /// circle's edge, and the two lenses disagree across the whole overlap band.
     Equidistant { k: [f64; 4] },
 }
 
@@ -247,12 +250,11 @@ impl FisheyeLens {
             FisheyeProjection::Equidistant { k } => {
                 let rho = x.hypot(y);
                 let theta = rho.atan2(z);
-                // past ~110° the polynomial stops growing: no real lens sees that far
+                // no real lens of this kind sees past ~110°, and the polynomial is not fitted there
                 if theta > 110f64.to_radians() {
                     return None;
                 }
-                let t2 = theta * theta;
-                let td = theta * (1.0 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))));
+                let td = theta * (1.0 + theta * (k[0] + theta * (k[1] + theta * (k[2] + theta * k[3]))));
                 if rho < 1e-12 { (0.0, 0.0) } else { (td * x / rho, td * y / rho) }
             }
         };
@@ -3165,6 +3167,29 @@ mod tests {
                 offset: [0.0; 3],
             }
         }
+    }
+
+    /// The Osmo 360's factory distortion reaches its circle's edge: past the side (90°) the
+    /// radius keeps growing and stays inside the 3840 px picture, as the picture that fills the
+    /// circle out to ~1900 px shows. Read as Kannala–Brandt it would turn back at 91°.
+    #[test]
+    fn the_osmo_360_polynomial_reaches_past_the_side() {
+        let lens = FisheyeLens {
+            fx: 1048.83,
+            fy: 1048.71,
+            cx: 1910.28,
+            cy: 1913.68,
+            projection: FisheyeProjection::Equidistant { k: [0.0659, -0.00993, 0.0072, -0.00544] },
+            rotation: rot_yx(0.0, 0.0),
+            offset: [0.0; 3],
+        };
+        let radius = |deg: f64| {
+            let t = deg.to_radians();
+            lens.project(t.sin(), 0.0, t.cos()).map(|(u, v)| (u - lens.cx).hypot(v - lens.cy))
+        };
+        let (side, past) = (radius(90.0).expect("90°"), radius(97.0).expect("97°"));
+        assert!(past > side, "the radius grows past the side: {side} then {past}");
+        assert!(past < 1920.0 && side > 1600.0, "the band lands near the circle's edge: {side}..{past}");
     }
 
     /// The steepstep (Studio's `alphaNormalized`) is a symmetric S-curve: fixed
