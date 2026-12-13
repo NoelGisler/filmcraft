@@ -1423,6 +1423,9 @@ impl MediaSource for UnsupportedAsSlate {
     fn camera_attitude(&self, t: filmcraft_time::Tick) -> Option<[[f64; 3]; 3]> {
         self.inner.camera_attitude(t)
     }
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.inner.sensor_rows()
+    }
     fn raw_info(&self) -> Option<filmcraft_media::raw::RawInfo> {
         self.inner.raw_info()
     }
@@ -1501,6 +1504,9 @@ impl MediaSource for DamagedAsSlate {
     fn camera_attitude(&self, t: filmcraft_time::Tick) -> Option<[[f64; 3]; 3]> {
         self.inner.camera_attitude(t)
     }
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.inner.sensor_rows()
+    }
 }
 
 /// A proxy standing in for its full-resolution media: reports the full-resolution info and hands
@@ -1550,6 +1556,11 @@ impl MediaSource for ProxySource {
     /// The proxy's attitude: a camera's proxy carries the same gyroscope record as its recording.
     fn camera_attitude(&self, t: filmcraft_time::Tick) -> Option<[[f64; 3]; 3]> {
         self.proxy.camera_attitude(t)
+    }
+    /// The proxy's lenses: a camera's proxy is stitched from the same lenses (only smaller), and
+    /// a row's place in the readout does not depend on the size.
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.proxy.sensor_rows()
     }
 }
 

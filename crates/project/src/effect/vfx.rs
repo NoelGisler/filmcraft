@@ -258,6 +258,15 @@ pub(super) fn reframes() -> Vec<EffectDef> {
             // calms more, and 0 holds the world still from the clip's first frame.
             fixed(b("stabilize", "Stabilize", false)),
             fixed(fs("stabilize_smoothing", "Stabilize Smoothing", 1.0, (0.0, 10.0), (0.0, 5.0), "s", 1)),
+            // Horizon Lock keeps the steadied view upright and follows only the camera's heading.
+            // Gyro Offset moves the motion record against the picture when the two are out of
+            // step. Rolling Shutter is the time the camera's sensors take to read a picture from
+            // the top row to the bottom one (negative: bottom to top); each row is then turned
+            // back by where the camera was when that row was read, which takes out the wobble
+            // fast shake leaves inside a frame.
+            fixed(b("stabilize_horizon", "Horizon Lock", false)),
+            fixed(fs("stabilize_offset", "Gyro Offset", 0.0, (-1000.0, 1000.0), (-100.0, 100.0), "ms", 1)),
+            fixed(fs("rolling_shutter", "Rolling Shutter", 0.0, (-100.0, 100.0), (-40.0, 40.0), "ms", 1)),
         ],
     )]
 }

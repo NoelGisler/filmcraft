@@ -1118,6 +1118,125 @@ fn stabilize_turns_the_view_back_against_the_camera() {
     assert!(down < up * 0.1, "the steadied view looks down, not up: {down} against {up}");
 }
 
+/// A clip whose camera faced `attitude(dt)` (the record's frame, y down) `dt` seconds from now,
+/// and whose picture lies on one front-facing sensor when `rows` says so.
+struct MovingCamera {
+    base: SeqEnv,
+    attitude: fn(f64) -> [[f64; 3]; 3],
+    rows: Option<filmcraft_media::SensorRows>,
+}
+
+impl FxEnv for MovingCamera {
+    fn frame(&self, dt: f64, upto: &EffectInstance) -> Option<Image> {
+        self.base.frame(dt, upto)
+    }
+    fn source_frame(&self, dt: f64, scale: f32) -> Option<Image> {
+        self.base.source_frame(dt, scale)
+    }
+    fn track(&self, index: usize) -> Option<Image> {
+        self.base.track(index)
+    }
+    fn layer_to_output(&self) -> Affine {
+        self.base.layer_to_output()
+    }
+    fn clip_seconds(&self) -> f64 {
+        5.0
+    }
+    fn clip_offset(&self) -> f64 {
+        1.0
+    }
+    fn frame_rate(&self) -> f64 {
+        24.0
+    }
+    fn media_timecode(&self) -> String {
+        String::new()
+    }
+    fn file_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_size(&self) -> (u32, u32) {
+        self.base.seq
+    }
+    fn source_size(&self) -> (u32, u32) {
+        self.base.seq
+    }
+    fn clip_key(&self) -> u64 {
+        1
+    }
+    fn camera_attitude(&self, dt: f64) -> Option<[[f64; 3]; 3]> {
+        Some((self.attitude)(dt))
+    }
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.rows.clone()
+    }
+}
+
+/// A turn of `deg` degrees about the record's x (sideways) axis.
+fn about_x(deg: f64) -> [[f64; 3]; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+}
+
+/// A turn of `deg` degrees about the record's y (vertical) axis.
+fn about_y(deg: f64) -> [[f64; 3]; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+}
+
+/// Horizon Lock stands a camera that was held tipped the whole clip upright: smoothing alone
+/// follows the tip (nothing to steady), the lock looks level.
+#[test]
+fn horizon_lock_levels_a_tipped_camera() {
+    let eq = picture(64, 36);
+    let env = MovingCamera { base: SeqEnv { m: Affine::IDENTITY, seq: (64, 36), scale: 1.0 }, attitude: |_| about_x(30.0), rows: None };
+    let mut c = cx();
+    c.env = Some(&env);
+    let mut steady = inst("vr_insta360_reframe");
+    set(&mut steady, "stabilize", ParamValue::Bool(true));
+    let follow = run("vr_insta360_reframe", &steady, &eq, &c);
+    set(&mut steady, "stabilize_horizon", ParamValue::Bool(true));
+    let level = run("vr_insta360_reframe", &steady, &eq, &c);
+    let plain = run("vr_insta360_reframe", &inst("vr_insta360_reframe"), &eq, &cx());
+    let diff = |a: &Image, b: &Image| a.px.iter().zip(&b.px).map(|(x, y)| (x - y).abs()).sum::<f32>();
+    assert!(diff(&follow, &plain) < 1e-3, "without the lock a steady camera's view is its own");
+    let tilted = |tilt: f64| {
+        let mut e = inst("vr_insta360_reframe");
+        setf(&mut e, "tilt", tilt);
+        run("vr_insta360_reframe", &e, &eq, &cx())
+    };
+    let best = diff(&level, &tilted(30.0)).min(diff(&level, &tilted(-30.0)));
+    assert!(best < diff(&level, &plain) * 0.1, "the lock turns the view by the camera's tip: {best} against {}", diff(&level, &plain));
+}
+
+/// Rolling Shutter looks each sensor row up where the turning camera faced when that row was
+/// read: the middle row is the frame's own, the rows above and below move, the further the more.
+#[test]
+fn rolling_shutter_moves_rows_by_their_read_time() {
+    let eq = picture(64, 36);
+    // one lens facing forward, its 100-pixel image read top to bottom
+    let lens = filmcraft_media::RowLens { rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], fy: 100.0, cy: 50.0, height: 100.0 };
+    // panning fast, 200°/s
+    let env = MovingCamera {
+        base: SeqEnv { m: Affine::IDENTITY, seq: (64, 36), scale: 1.0 },
+        attitude: |dt| about_y(200.0 * dt),
+        rows: Some(filmcraft_media::SensorRows { lenses: vec![lens] }),
+    };
+    let mut c = cx();
+    c.env = Some(&env);
+    let mut steady = inst("vr_insta360_reframe");
+    set(&mut steady, "stabilize", ParamValue::Bool(true));
+    setf(&mut steady, "stabilize_smoothing", 0.5);
+    let off = run("vr_insta360_reframe", &steady, &eq, &c);
+    setf(&mut steady, "rolling_shutter", 30.0);
+    let on = run("vr_insta360_reframe", &steady, &eq, &c);
+    let row = |y: usize| (0..64).map(|x| off.get(x, y).iter().zip(on.get(x, y)).map(|(a, b)| (a - b).abs()).sum::<f32>()).sum::<f32>();
+    let (top, middle, bottom) = (row(2), row(18), row(33));
+    assert!(top > middle * 4.0 && bottom > middle * 4.0, "the rows read early and late move, the middle one hardly: {top} {middle} {bottom}");
+}
+
 #[test]
 fn insta360_resolution_measures_the_window_in_sequence_pixels() {
     // The 1080P choices must cut their window in the SEQUENCE's pixels, not the working layer's:

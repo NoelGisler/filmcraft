@@ -80,35 +80,117 @@ fn lenses_for(meta: Option<&filmcraft_osmo360::Meta>, circle: u32) -> Option<[Fi
     Some([lens(&a), lens(&b)])
 }
 
-/// The most attitude samples read from one file: a frame each, so ten hours at 60 fps.
-const MAX_ATTITUDE_SAMPLES: usize = 2_160_000;
+/// The most attitude samples kept from one file: about 16 minutes of the camera's millisecond
+/// stream (a longer recording keeps every second, third, ... sample, still far more than one a
+/// frame).
+const MAX_ATTITUDE_SAMPLES: usize = 1_000_000;
 
-/// Reads the camera's attitude from every sample of its metadata track: the body's attitude
-/// each frame ([`filmcraft_osmo360::parse_frame_attitude`]) turned into the stitched sphere's
-/// frame, which is the front lens's nominal mount in the body (as [`lenses_for`] sets it up).
+/// The most metadata samples (frames) read from one file: ten hours at 60 fps.
+const MAX_META_SAMPLES: usize = 2_160_000;
+
+/// Reads the camera's attitude from its metadata track, turned into the stitched sphere's
+/// frame (the front lens's nominal mount in the body, as [`lenses_for`] sets it up).
+///
+/// Each frame's sample carries a batch of the camera's millisecond attitude stream
+/// ([`filmcraft_osmo360::parse_frame_motion`]); the track is that whole stream, each sample timed
+/// on the camera's clock (the batch's start, then evenly up to the next batch's). The clock is
+/// laid onto media time by the frame's own attitude, which is one of the stream's samples (the
+/// one at the middle of the frame's readout): that sample lands on the frame's presentation
+/// time, so a frame shows the attitude it was recorded at. A file without the stream gives
+/// one attitude a frame, at the frame's time.
 fn attitude_reader(meta: Option<&filmcraft_osmo360::Meta>) -> Option<AttitudeReader> {
     let [front, _] = meta?.lenses?;
     let sphere_to_body = nominal(&front.rotation());
+    // the quaternion takes world directions into the body; its transpose takes the body to the world
+    let to_sphere = move |q: [f64; 4]| crate::stitch::mat_mul(&transpose(&filmcraft_osmo360::Lens { orientation: q, ..front }.rotation()), &sphere_to_body);
     Some(Box::new(move |mp4: &Mp4Source| {
         let ti = meta_track(mp4)?;
         let track = mp4.file.tracks.get(ti)?;
         let ts = i64::from(track.timescale);
-        if ts <= 0 || track.samples.len() > MAX_ATTITUDE_SAMPLES {
+        if ts <= 0 || track.samples.len() > MAX_META_SAMPLES {
             return None;
         }
         let first = track.samples.first()?.pts;
-        let samples: Vec<_> = (0..track.samples.len())
+        // (presentation µs, the frame's motion record) for each frame
+        let frames: Vec<(i64, filmcraft_osmo360::FrameMotion)> = (0..track.samples.len())
             .filter(|&i| track.samples.get(i).is_some_and(|s| s.size as usize <= filmcraft_osmo360::MAX_SAMPLE))
             .filter_map(|i| {
-                let q = filmcraft_osmo360::parse_frame_attitude(&mp4.read(ti, i).ok()?)?;
+                let m = filmcraft_osmo360::parse_frame_motion(&mp4.read(ti, i).ok()?)?;
                 let pts = track.samples.get(i)?.pts.checked_sub(first)?;
-                // the quaternion takes world directions into the body; its transpose takes the body to the world
-                let body_to_world = transpose(&filmcraft_osmo360::Lens { orientation: q, ..front }.rotation());
-                Some((filmcraft_time::Tick::from_rational(pts, 1, ts), crate::stitch::mat_mul(&body_to_world, &sphere_to_body)))
+                Some((i64::try_from(i128::from(pts) * 1_000_000 / i128::from(ts)).ok()?, m))
             })
             .collect();
+        let samples = match stream(&frames) {
+            Some(stream) => stream.into_iter().map(|(t, q)| (filmcraft_time::Tick::from_rational(t, 1, 1_000_000), to_sphere(q))).collect::<Vec<_>>(),
+            None => frames.iter().filter_map(|(t, m)| Some((filmcraft_time::Tick::from_rational(*t, 1, 1_000_000), to_sphere(m.attitude?)))).collect(),
+        };
         (!samples.is_empty()).then(|| AttitudeTrack::new(samples))
     }))
+}
+
+/// The camera's millisecond attitude stream over `frames` ((presentation µs, motion record)),
+/// each sample timed in media µs. None when the file carries no stream.
+fn stream(frames: &[(i64, filmcraft_osmo360::FrameMotion)]) -> Option<Vec<(i64, [f64; 4])>> {
+    // the batches with a start, in camera-clock order, each with its frame
+    let batches: Vec<(i64, usize)> = frames
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (_, m))| Some((i64::try_from(m.batch_us?).ok()?, k)))
+        .filter(|(_, k)| frames.get(*k).is_some_and(|f| !f.1.attitudes.is_empty()))
+        .collect();
+    if batches.is_empty() {
+        return None;
+    }
+    // A batch runs evenly up to the next one's start; the last one keeps the step before it
+    // (about a millisecond). A gap the camera skipped (a step far from that) falls back too.
+    let typical = {
+        let mut steps: Vec<i64> = batches
+            .windows(2)
+            .filter_map(|w| {
+                let n = frames.get(w[0].1)?.1.attitudes.len() as i64;
+                (n > 0).then(|| (w[1].0 - w[0].0) / n)
+            })
+            .filter(|s| (100..=10_000).contains(s))
+            .collect();
+        steps.sort_unstable();
+        steps.get(steps.len() / 2).copied().unwrap_or(1000)
+    };
+    let mut timed: Vec<(i64, [f64; 4])> = Vec::new();
+    // where each frame's batch sits in `timed`
+    let mut spans = vec![0..0; frames.len()];
+    for (j, &(start, k)) in batches.iter().enumerate() {
+        let qs = &frames.get(k)?.1.attitudes;
+        let n = qs.len() as f64;
+        let step = match batches.get(j + 1) {
+            Some(&(next, _)) if ((next - start) as f64 / n - typical as f64).abs() <= typical as f64 * 0.5 => (next - start) as f64 / n,
+            _ => typical as f64,
+        };
+        let at = timed.len();
+        timed.extend(qs.iter().enumerate().map(|(i, q)| (start + (i as f64 * step).round() as i64, *q)));
+        if let Some(span) = spans.get_mut(k) {
+            *span = at..timed.len();
+        }
+    }
+    // Lay the camera's clock onto media time: each frame's own attitude is one of its batch's
+    // samples; where it is found, that sample's camera time minus the frame's presentation time
+    // is the clock's offset. The median over the frames speaks for all of them. Without any
+    // match the frame's own clock time stands for its presentation.
+    let mut offsets: Vec<i64> = Vec::new();
+    for (k, (pts, m)) in frames.iter().enumerate() {
+        let Some(q) = m.attitude else { continue };
+        let batch = spans.get(k).and_then(|r| timed.get(r.clone())).unwrap_or_default();
+        let hit = batch.iter().find(|s| s.1.iter().zip(&q).map(|(a, b)| a * b).sum::<f64>().abs() > 1.0 - 1e-12);
+        if let Some(s) = hit {
+            offsets.push(s.0 - pts);
+        }
+    }
+    if offsets.is_empty() {
+        offsets = frames.iter().filter_map(|(pts, m)| Some(i64::try_from(m.frame_us?).ok()? - pts)).collect();
+    }
+    offsets.sort_unstable();
+    let origin = *offsets.get(offsets.len() / 2)?;
+    let keep = timed.len().div_ceil(MAX_ATTITUDE_SAMPLES).max(1);
+    Some(timed.into_iter().step_by(keep).map(|(t, q)| (t - origin, q)).collect())
 }
 
 /// The format's name in the clip's information.
@@ -228,6 +310,43 @@ pub fn lrf_reader_opener(name: &str, head: &[u8], reader: &filmcraft_media::Shar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A quaternion turned `deg` degrees about x.
+    fn q(deg: f64) -> [f64; 4] {
+        let (s, c) = (deg.to_radians() / 2.0).sin_cos();
+        [s, 0.0, 0.0, c]
+    }
+
+    /// The millisecond stream is laid onto media time by each frame's own attitude: the stream
+    /// sample equal to it lands on the frame's presentation time, whatever the camera's clock
+    /// reads, and the samples between run evenly.
+    #[test]
+    fn the_attitude_stream_meets_each_frame_at_its_own_attitude() {
+        // 25 fps: frames 40 ms apart; the camera's clock starts at 5 s; 40 samples a frame,
+        // 1 ms apart; the frame's own attitude is its batch's tenth sample (9 ms in)
+        let frames: Vec<(i64, filmcraft_osmo360::FrameMotion)> = (0..4)
+            .map(|k: i64| {
+                let attitudes: Vec<[f64; 4]> = (0..40).map(|i| q((k * 40 + i) as f64 * 0.1)).collect();
+                let m = filmcraft_osmo360::FrameMotion {
+                    frame_us: Some(5_000_000 + k as u64 * 40_000),
+                    attitude: Some(attitudes[9]),
+                    batch_us: Some(5_000_000 + k as u64 * 40_000),
+                    attitudes,
+                };
+                (k * 40_000, m)
+            })
+            .collect();
+        let s = stream(&frames).expect("a stream");
+        assert_eq!(s.len(), 160);
+        for (k, (pts, m)) in frames.iter().enumerate() {
+            let at = s.iter().find(|(_, a)| Some(*a) == m.attitude).map(|(t, _)| *t);
+            assert_eq!(at, Some(*pts), "frame {k}'s attitude at its presentation");
+        }
+        assert!(s.windows(2).all(|w| w[1].0 - w[0].0 == 1000), "evenly a millisecond apart");
+        // without the stream there is none
+        let bare: Vec<_> = frames.iter().map(|(t, m)| (*t, filmcraft_osmo360::FrameMotion { attitudes: Vec::new(), batch_us: None, ..m.clone() })).collect();
+        assert!(stream(&bare).is_none());
+    }
 
     #[test]
     fn name_gates_ignore_case() {

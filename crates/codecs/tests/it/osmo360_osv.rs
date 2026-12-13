@@ -71,3 +71,25 @@ fn real_osv_and_lrf_stitch_to_equirect() {
     let last = main.camera_attitude(main.info().duration).expect("attitude at the end");
     assert!(first != last, "a handheld clip's attitude changes");
 }
+
+/// Between two of the camera's samples the attitude turns in proportion, so a frame (or a
+/// smoothing window) between them does not snap to the nearer one.
+#[test]
+fn the_attitude_turns_in_proportion_between_samples() {
+    use filmcraft_codecs::dual_fisheye::AttitudeTrack;
+    use filmcraft_time::Tick;
+    let about_y = |deg: f64| {
+        let (s, c) = deg.to_radians().sin_cos();
+        [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+    };
+    let track = AttitudeTrack::new(vec![(Tick::from_seconds_f64(1.0), about_y(10.0)), (Tick::ZERO, about_y(0.0))]);
+    let angle = |t: f64| {
+        let m = track.at(Tick::from_seconds_f64(t)).expect("attitude");
+        m[0][2].atan2(m[0][0]).to_degrees()
+    };
+    let (a, b, c) = (angle(0.25), angle(0.5), angle(0.75));
+    assert!(0.0 < a && a < b && b < c && c < 10.0, "turning steadily: {a} {b} {c}");
+    assert!((b - 5.0).abs() < 1e-6, "half way at the middle: {b}");
+    // held outside the record
+    assert!((angle(-1.0)).abs() < 1e-9 && (angle(2.0) - 10.0).abs() < 1e-9);
+}

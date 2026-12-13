@@ -470,10 +470,14 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             let r = transpose(rotation(pitch, yaw, roll));
             // Stabilize turns the aim against the camera's own motion: the view is aimed in the
             // steadied sphere and then carried into the picture's.
-            let r = match steadying(e, cx) {
-                Some(k) => mmul(k, r),
+            let steady = steadying(e, cx);
+            let r = match &steady {
+                Some(k) => mmul(k.turn, r),
                 None => r,
             };
+            // Rolling Shutter: each sensor row saw the world a little later than the one above it,
+            // while the camera kept turning; a direction is looked up where that row's camera put it.
+            let shutter = steady.as_ref().and_then(|k| Some((k.rows.as_ref()?, k.row_turns.as_slice()))).filter(|(_, turns)| turns.len() >= 2);
             // The radial blend weight between rectilinear (0) and fisheye/equidistant (1):
             // The vendor plugin's Distortion Control sweeps its Projection mode's range, No Distortion
             // rectilinear→half and Distortion half→full, so it works in both.
@@ -539,7 +543,15 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
                                 let (st, ct) = t.sin_cos();
                                 [st * px / rho, st * py / rho, ct]
                             };
-                            sample_dir(&src, mvec(&r, d))
+                            let s = mvec(&r, d);
+                            let s = match shutter {
+                                Some((rows, turns)) => match rows.row([s[0], -s[1], s[2]]) {
+                                    Some(row) => mvec(&row_turn(turns, row), s),
+                                    None => s,
+                                },
+                                None => s,
+                            };
+                            sample_dir(&src, s)
                         };
                         row[x * 4..x * 4 + 4].copy_from_slice(&o);
                     }
@@ -550,35 +562,144 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
     }
 }
 
-/// Most attitude samples averaged for one frame's steadied direction.
-const STEADY_SAMPLES: usize = 61;
+/// Most attitude samples weighed for one frame's steadied direction.
+const STEADY_SAMPLES: usize = 241;
 
-/// Sphere Reframe's Stabilize: the turn taking directions of the steadied sphere into the
-/// picture's own, from the camera's attitude record. The steadied sphere follows the camera's
-/// attitude averaged over Stabilize Smoothing seconds around now, so the shake under that
-/// time is turned back and slower deliberate turns still come through; Smoothing 0 holds it
-/// on the attitude at the clip's first frame. None when Stabilize is off or the media carries
-/// no record.
-fn steadying(e: &EffectInstance, cx: &FxCtx) -> Option<M3> {
+/// Rows of the sensors whose turn Rolling Shutter looks up; the rows between take the turn in
+/// proportion (the camera's record has about a sample a millisecond, a readout ~20).
+const ROW_TURNS: usize = 33;
+
+/// The turn for sensor row `row` (−0.5 first … 0.5 last) from the evenly spaced `turns`.
+fn row_turn(turns: &[M3], row: f64) -> M3 {
+    let last = turns.len().saturating_sub(1);
+    let x = ((row + 0.5) * last as f64).clamp(0.0, last as f64);
+    let i = (x.floor() as usize).min(last.saturating_sub(1));
+    let f = x - i as f64;
+    match (turns.get(i), turns.get(i + 1)) {
+        (Some(a), Some(b)) => {
+            let mut o = [[0.0; 3]; 3];
+            for (r, row) in o.iter_mut().enumerate() {
+                for (c, v) in row.iter_mut().enumerate() {
+                    *v = a[r][c] + (b[r][c] - a[r][c]) * f;
+                }
+            }
+            o
+        }
+        (Some(a), None) => *a,
+        _ => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    }
+}
+
+/// Attitude samples taken over the whole clip to find which way is up for Horizon Lock.
+const UP_SAMPLES: usize = 33;
+
+/// What Sphere Reframe's Stabilize does to one frame.
+struct Steady {
+    /// The turn taking directions of the steadied sphere into the picture's own (y up).
+    turn: M3,
+    /// Rolling Shutter: for rows evenly spaced from the sensors' first (−0.5) to their last
+    /// (0.5), the turn taking a direction of the picture's sphere (y up, as the frame's middle
+    /// row saw it) to where that row saw it. Empty when Rolling Shutter is off.
+    row_turns: Vec<M3>,
+    /// How the picture lies on the sensors, when the media says.
+    rows: Option<filmcraft_media::SensorRows>,
+}
+
+/// Sphere Reframe's Stabilize, from the camera's attitude record. The steadied sphere follows
+/// the camera's attitude smoothed over Stabilize Smoothing seconds around now, so the shake
+/// under that time is turned back and slower deliberate turns still come through; Smoothing 0
+/// holds it on the attitude at the clip's first frame. The smoothing weighs the record with a
+/// bell curve (its standard deviation a quarter of the Smoothing time) taken at many points
+/// between the camera's samples, so the steadied direction glides from frame to frame instead
+/// of moving in steps as samples enter and leave a window. Horizon Lock keeps the steadied
+/// sphere upright, following only the camera's heading; Gyro Offset moves the record against the
+/// picture. None when Stabilize is off or the media carries no record.
+fn steadying(e: &EffectInstance, cx: &FxCtx) -> Option<Steady> {
     if !bv(e, "stabilize") {
         return None;
     }
     let env = cx.env?;
-    let now = env.camera_attitude(0.0)?;
+    let offset = fix(fv(e, "stabilize_offset", cx) as f64, 0.0).clamp(-1000.0, 1000.0) / 1000.0;
+    let at = |dt: f64| env.camera_attitude(dt + offset);
+    let now = at(0.0)?;
     let span = fix(fv(e, "stabilize_smoothing", cx) as f64, 1.0).clamp(0.0, 10.0);
-    let target = if span <= 0.0 {
-        env.camera_attitude(-env.clip_offset())?
+    let fps = fix(env.frame_rate(), 30.0).clamp(1.0, 240.0);
+    let mut target = if span <= 0.0 {
+        at(-env.clip_offset())?
     } else {
-        let fps = fix(env.frame_rate(), 30.0).clamp(1.0, 240.0);
-        let n = ((span * fps).round() as usize).clamp(2, STEADY_SAMPLES);
-        let samples: Vec<M3> = (0..n).filter_map(|i| env.camera_attitude(span * (i as f64 / (n - 1) as f64 - 0.5))).collect();
+        let sigma = span / 4.0;
+        let reach = 3.0 * sigma;
+        // two points a frame at least, so no frame's sample is skipped over
+        let n = ((2.0 * reach * fps * 2.0).ceil() as usize + 1).clamp(3, STEADY_SAMPLES);
+        let samples: Vec<(M3, f64)> = (0..n)
+            .filter_map(|i| {
+                let dt = reach * (2.0 * i as f64 / (n - 1) as f64 - 1.0);
+                Some((at(dt)?, (-0.5 * (dt / sigma).powi(2)).exp()))
+            })
+            .collect();
         mean_rotation(&samples)?
     };
+    if bv(e, "stabilize_horizon")
+        && let Some(level) = level(&target, &world_up(env, &at)?)
+    {
+        target = level;
+    }
     // The record speaks in the picture's sphere with y down (the stitch's frame); these
     // effects aim with y up, so the turn is carried across by flipping y on both sides.
-    let k = mmul(transpose(now), target);
     let flip = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]];
-    Some(mmul(flip, mmul(k, flip)))
+    let turn = mmul(flip, mmul(mmul(transpose(now), target), flip));
+    // Each row saw the world when the camera faced A(δ), δ its time from the middle row: a
+    // direction s of the frame (as the middle row's camera, A(0), saw it) lies at A(δ)ᵀ A(0) s
+    // in that row.
+    let readout = fix(fv(e, "rolling_shutter", cx) as f64, 0.0).clamp(-100.0, 100.0) / 1000.0;
+    let rows = if readout != 0.0 { env.sensor_rows() } else { None };
+    let row_turns = match rows {
+        Some(_) => (0..ROW_TURNS)
+            .map(|i| {
+                let dt = readout * (i as f64 / (ROW_TURNS - 1) as f64 - 0.5);
+                let a = at(dt).unwrap_or(now);
+                mmul(flip, mmul(mmul(transpose(a), now), flip))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    Some(Steady { turn, row_turns, rows })
+}
+
+/// Which way is up in the record's world, for Horizon Lock: the world axis nearest the
+/// direction the camera's top pointed on average over the clip (the record's world is levelled
+/// by gravity, so one of its axes is up). In the record's frame (y down).
+fn world_up(env: &dyn super::FxEnv, at: &dyn Fn(f64) -> Option<M3>) -> Option<V3> {
+    let (start, len) = (-env.clip_offset(), fix(env.clip_seconds(), 0.0).max(0.0));
+    let mut sum = [0.0; 3];
+    for i in 0..UP_SAMPLES {
+        let m = at(start + len * i as f64 / (UP_SAMPLES - 1) as f64)?;
+        // the picture's up is −y in the record's frame
+        let up = mvec(&m, [0.0, -1.0, 0.0]);
+        sum = [sum[0] + up[0], sum[1] + up[1], sum[2] + up[2]];
+    }
+    let k = (0..3).max_by(|&a, &b| sum[a].abs().total_cmp(&sum[b].abs()))?;
+    let mut up = [0.0; 3];
+    up[k] = if sum[k] < 0.0 { -1.0 } else { 1.0 };
+    (sum[k] != 0.0).then_some(up)
+}
+
+/// `m` (taking the record's sphere into its world) turned upright about `up`: the same heading,
+/// with the sphere's top pointing up. None when `m` looks straight up or down, where there is no
+/// heading to keep.
+fn level(m: &M3, up: &V3) -> Option<M3> {
+    let f = mvec(m, [0.0, 0.0, 1.0]);
+    let along = dot(f, *up);
+    let fh = [f[0] - along * up[0], f[1] - along * up[1], f[2] - along * up[2]];
+    let n = dot(fh, fh).sqrt();
+    if n.is_nan() || n <= 1e-6 {
+        return None;
+    }
+    let z = fh.map(|v| v / n);
+    let y = up.map(|v| -v);
+    let x = cross(y, z);
+    // the columns are where the sphere's axes land in the world
+    Some([[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]])
 }
 
 /// The rotation's unit quaternion `[x, y, z, w]`.
@@ -610,14 +731,15 @@ fn rot_of([x, y, z, w]: [f64; 4]) -> M3 {
     ]
 }
 
-/// The mean of nearby rotations: their quaternions summed on one side of the sphere of
-/// quaternions (q and −q are the same turn), normalised. None for none, or a degenerate sum.
-fn mean_rotation(ms: &[M3]) -> Option<M3> {
-    let first = quat_of(ms.first()?);
+/// The weighted mean of nearby rotations: their quaternions summed with their weights on one
+/// side of the sphere of quaternions (q and −q are the same turn), normalised. None for none,
+/// or a degenerate sum.
+fn mean_rotation(ms: &[(M3, f64)]) -> Option<M3> {
+    let first = quat_of(&ms.first()?.0);
     let mut sum = [0.0; 4];
-    for m in ms {
+    for (m, w) in ms {
         let q = quat_of(m);
-        let sign = if q.iter().zip(&first).map(|(a, b)| a * b).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+        let sign = if q.iter().zip(&first).map(|(a, b)| a * b).sum::<f64>() < 0.0 { -w } else { *w };
         for (s, v) in sum.iter_mut().zip(q) {
             *s += sign * v;
         }

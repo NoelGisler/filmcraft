@@ -365,6 +365,9 @@ impl filmcraft_media::MediaSource for TimedSource {
     fn camera_attitude(&self, t: filmcraft_time::Tick) -> Option<[[f64; 3]; 3]> {
         self.0.camera_attitude(t)
     }
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.0.sensor_rows()
+    }
 }
 
 /// The job's source provider: the pool, with source fetches timed (the time feeds
