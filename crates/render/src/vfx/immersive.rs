@@ -574,7 +574,11 @@ fn steadying(e: &EffectInstance, cx: &FxCtx) -> Option<M3> {
         let samples: Vec<M3> = (0..n).filter_map(|i| env.camera_attitude(span * (i as f64 / (n - 1) as f64 - 0.5))).collect();
         mean_rotation(&samples)?
     };
-    Some(mmul(transpose(now), target))
+    // The record speaks in the picture's sphere with y down (the stitch's frame); these
+    // effects aim with y up, so the turn is carried across by flipping y on both sides.
+    let k = mmul(transpose(now), target);
+    let flip = [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]];
+    Some(mmul(flip, mmul(k, flip)))
 }
 
 /// The rotation's unit quaternion `[x, y, z, w]`.
