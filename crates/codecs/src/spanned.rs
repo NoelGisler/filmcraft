@@ -92,6 +92,10 @@ impl MediaSource for SpannedSource {
         self.parts.first()?.sensor_rows()
     }
 
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.parts.first()?.world_up()
+    }
+
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         let rate = i64::from(sample_rate.max(1));
         let ch = self.info.audio_streams.get(stream).map_or(2, |a| a.channels.max(1) as usize);

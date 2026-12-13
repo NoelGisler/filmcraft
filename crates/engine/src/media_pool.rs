@@ -1426,6 +1426,9 @@ impl MediaSource for UnsupportedAsSlate {
     fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
         self.inner.sensor_rows()
     }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.inner.world_up()
+    }
     fn raw_info(&self) -> Option<filmcraft_media::raw::RawInfo> {
         self.inner.raw_info()
     }
@@ -1507,6 +1510,9 @@ impl MediaSource for DamagedAsSlate {
     fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
         self.inner.sensor_rows()
     }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.inner.world_up()
+    }
 }
 
 /// A proxy standing in for its full-resolution media: reports the full-resolution info and hands
@@ -1561,6 +1567,9 @@ impl MediaSource for ProxySource {
     /// a row's place in the readout does not depend on the size.
     fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
         self.proxy.sensor_rows()
+    }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.proxy.world_up()
     }
 }
 

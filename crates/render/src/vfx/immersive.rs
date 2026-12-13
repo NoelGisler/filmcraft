@@ -666,10 +666,13 @@ fn steadying(e: &EffectInstance, cx: &FxCtx) -> Option<Steady> {
     Some(Steady { turn, row_turns, rows })
 }
 
-/// Which way is up in the record's world, for Horizon Lock: the world axis nearest the
-/// direction the camera's top pointed on average over the clip (the record's world is levelled
-/// by gravity, so one of its axes is up). In the record's frame (y down).
+/// Which way is up in the record's world, for Horizon Lock: what the media says (its camera's
+/// accelerometer), otherwise the world axis nearest the direction the camera's top pointed on
+/// average over the clip. In the record's frame (y down).
 fn world_up(env: &dyn super::FxEnv, at: &dyn Fn(f64) -> Option<M3>) -> Option<V3> {
+    if let Some(up) = env.world_up().filter(|u| u.iter().all(|v| v.is_finite()) && dot(*u, *u) > 0.5) {
+        return Some(up);
+    }
     let (start, len) = (-env.clip_offset(), fix(env.clip_seconds(), 0.0).max(0.0));
     let mut sum = [0.0; 3];
     for i in 0..UP_SAMPLES {

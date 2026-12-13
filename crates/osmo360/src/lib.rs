@@ -155,6 +155,9 @@ pub struct FrameMotion {
     /// unit quaternion `[x, y, z, w]` taking the world into the body, like `attitude`.
     pub batch_us: Option<u64>,
     pub attitudes: Vec<[f64; 4]>,
+    /// The accelerometer at the frame, in g along the body's axes (field `3.2.10`, its fields
+    /// `2`–`4`): at rest it is gravity, which says which way is up.
+    pub accel: Option<[f64; 3]>,
 }
 
 /// The camera's motion record for one frame: its time, the attitude at the frame and the
@@ -167,6 +170,7 @@ pub fn parse_frame_motion(sample: &[u8]) -> Option<FrameMotion> {
     let mut m = FrameMotion { attitude: parse_frame_attitude(sample), ..FrameMotion::default() };
     let Some(frame) = sub(sample, 3) else { return Some(m) };
     m.frame_us = sub(frame, 1).and_then(|b| varint_field(b, 2));
+    m.accel = sub(frame, 2).and_then(|b| sub(b, 10)).and_then(accel);
     for stream in Fields::new(frame).filter_map(|f| bytes_of(&f, 3)) {
         for imu in Fields::new(stream).filter_map(|f| bytes_of(&f, 2)) {
             for batch in Fields::new(imu).filter_map(|f| bytes_of(&f, 1)) {
@@ -185,6 +189,22 @@ pub fn parse_frame_motion(sample: &[u8]) -> Option<FrameMotion> {
         }
     }
     Some(m)
+}
+
+/// Three `f32` fields `2`–`4` as an acceleration in g; None when one is missing or it is not a
+/// plausible one (finite, under 16 g).
+fn accel(buf: &[u8]) -> Option<[f64; 3]> {
+    let mut a = [None::<f64>; 3];
+    for f in Fields::new(buf) {
+        if let (n @ 2..=4, Value::Fixed32(x)) = (f.number, f.value)
+            && let Some(slot) = a.get_mut(n as usize - 2)
+        {
+            *slot = Some(f64::from(f32::from_bits(x)));
+        }
+    }
+    let a = [a[0]?, a[1]?, a[2]?];
+    let n = a.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (n.is_finite() && n < 16.0).then_some(a)
 }
 
 /// The bytes of field `f` when it is the length-delimited field `n`.
@@ -505,6 +525,11 @@ mod tests {
         batch.extend(f32_field(4, 4.875));
         let mut stream = f32_field(5, 1.0);
         stream.extend(bytes(9, &quat(&quats[quats.len() / 2])));
+        let mut acc = f32_field(1, 0.5);
+        for (i, v) in [-0.09f32, -0.01, -0.98].into_iter().enumerate() {
+            acc.extend(f32_field(i as u32 + 2, v));
+        }
+        stream.extend(bytes(10, &acc));
         let mut frame = bytes(1, &header);
         frame.extend(bytes(2, &stream));
         frame.extend(bytes(3, &bytes(2, &bytes(1, &batch))));
@@ -517,6 +542,8 @@ mod tests {
         let m = parse_frame_motion(&motion_sample(1_000_000, 999_500, &quats)).expect("motion");
         assert_eq!(m.frame_us, Some(1_000_000));
         assert_eq!(m.batch_us, Some(999_500));
+        // gravity, mostly along the body's z
+        assert!(m.accel.is_some_and(|a| a[2] < -0.9 && a[0].abs() < 0.2), "{:?}", m.accel);
         // the stream in its order, the one that is not a rotation left out
         assert_eq!(m.attitudes.len(), 3);
         assert!(m.attitudes[0][0] < m.attitudes[1][0] && m.attitudes[1][0] < m.attitudes[2][0], "{:?}", m.attitudes);

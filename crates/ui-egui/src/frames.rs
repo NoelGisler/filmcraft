@@ -368,6 +368,9 @@ impl filmcraft_media::MediaSource for TimedSource {
     fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
         self.0.sensor_rows()
     }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.0.world_up()
+    }
 }
 
 /// The job's source provider: the pool, with source fetches timed (the time feeds

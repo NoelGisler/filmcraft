@@ -124,8 +124,37 @@ fn attitude_reader(meta: Option<&filmcraft_osmo360::Meta>) -> Option<AttitudeRea
             Some(stream) => stream.into_iter().map(|(t, q)| (filmcraft_time::Tick::from_rational(t, 1, 1_000_000), to_sphere(q))).collect::<Vec<_>>(),
             None => frames.iter().filter_map(|(t, m)| Some((filmcraft_time::Tick::from_rational(*t, 1, 1_000_000), to_sphere(m.attitude?)))).collect(),
         };
-        (!samples.is_empty()).then(|| AttitudeTrack::new(samples))
+        (!samples.is_empty()).then(|| AttitudeTrack::new(samples).with_up(world_up(&frames, &to_sphere, &sphere_to_body)))
     }))
+}
+
+/// Which way is up in the record's world: each frame's accelerometer reading (gravity, give or
+/// take the camera's own shaking) carried into the world by the frame's attitude, averaged. An
+/// accelerometer may report gravity or its reaction, so the sign is the one that agrees with
+/// where the picture's top pointed on average. None without readings.
+fn world_up(
+    frames: &[(i64, filmcraft_osmo360::FrameMotion)],
+    to_sphere: &dyn Fn([f64; 4]) -> [[f64; 3]; 3],
+    sphere_to_body: &[[f64; 3]; 3],
+) -> Option<[f64; 3]> {
+    let (mut g, mut top) = ([0.0; 3], [0.0; 3]);
+    for (_, m) in frames {
+        let (Some(a), Some(q)) = (m.accel, m.attitude) else { continue };
+        let world = to_sphere(q);
+        // the body's reading in the sphere's frame (sphere_to_body is a rotation: its transpose undoes it)
+        let s = [0, 1, 2].map(|i| (0..3).map(|k| sphere_to_body[k][i] * a[k]).sum::<f64>());
+        for i in 0..3 {
+            g[i] += (0..3).map(|k| world[i][k] * s[k]).sum::<f64>();
+            // the picture's top is −y in the sphere's frame
+            top[i] -= world[i][1];
+        }
+    }
+    let n = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+    if n.is_nan() || n <= 1e-9 {
+        return None;
+    }
+    let sign = if g[0] * top[0] + g[1] * top[1] + g[2] * top[2] < 0.0 { -1.0 } else { 1.0 };
+    Some(g.map(|v| sign * v / n))
 }
 
 /// The camera's millisecond attitude stream over `frames` ((presentation µs, motion record)),
@@ -317,6 +346,23 @@ mod tests {
         [s, 0.0, 0.0, c]
     }
 
+    /// Up is the accelerometer's axis, whichever way round the accelerometer reports gravity:
+    /// the picture's top settles it.
+    #[test]
+    fn up_follows_the_accelerometer_whichever_way_it_reports() {
+        let ident = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let to_sphere = |_: [f64; 4]| ident;
+        for reading in [[0.1, 1.0, 0.0], [-0.1, -1.0, 0.0]] {
+            let frames: Vec<_> = (0..3)
+                .map(|k| (k * 40_000, filmcraft_osmo360::FrameMotion { attitude: Some([0.0, 0.0, 0.0, 1.0]), accel: Some(reading), ..Default::default() }))
+                .collect();
+            let up = world_up(&frames, &to_sphere, &ident).expect("up");
+            // the sphere's y points down, so up is −y
+            assert!(up[1] < -0.99, "{up:?}");
+        }
+        assert_eq!(world_up(&[], &to_sphere, &ident), None);
+    }
+
     /// The millisecond stream is laid onto media time by each frame's own attitude: the stream
     /// sample equal to it lands on the frame's presentation time, whatever the camera's clock
     /// reads, and the samples between run evenly.
@@ -332,6 +378,7 @@ mod tests {
                     attitude: Some(attitudes[9]),
                     batch_us: Some(5_000_000 + k as u64 * 40_000),
                     attitudes,
+                    accel: None,
                 };
                 (k * 40_000, m)
             })

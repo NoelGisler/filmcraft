@@ -1229,6 +1229,7 @@ fn rolling_shutter_moves_rows_by_their_read_time() {
     let mut steady = inst("vr_insta360_reframe");
     set(&mut steady, "stabilize", ParamValue::Bool(true));
     setf(&mut steady, "stabilize_smoothing", 0.5);
+    setf(&mut steady, "rolling_shutter", 0.0);
     let off = run("vr_insta360_reframe", &steady, &eq, &c);
     setf(&mut steady, "rolling_shutter", 30.0);
     let on = run("vr_insta360_reframe", &steady, &eq, &c);

@@ -266,7 +266,7 @@ pub(super) fn reframes() -> Vec<EffectDef> {
             // fast shake leaves inside a frame.
             fixed(b("stabilize_horizon", "Horizon Lock", false)),
             fixed(fs("stabilize_offset", "Gyro Offset", 0.0, (-1000.0, 1000.0), (-100.0, 100.0), "ms", 1)),
-            fixed(fs("rolling_shutter", "Rolling Shutter", 0.0, (-100.0, 100.0), (-40.0, 40.0), "ms", 1)),
+            fixed(fs("rolling_shutter", "Rolling Shutter", 8.0, (-100.0, 100.0), (-40.0, 40.0), "ms", 1)),
         ],
     )]
 }

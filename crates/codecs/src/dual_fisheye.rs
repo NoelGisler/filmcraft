@@ -158,6 +158,10 @@ impl MediaSource for DualTrackFisheye {
     fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
         self.lenses.as_ref().map(|l| sensor_rows(l, self.circle))
     }
+
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.attitude.track(&self.mp4)?.up()
+    }
 }
 
 /// Which half of a [`CirclePairFisheye`] frame holds the front lens.
@@ -260,6 +264,10 @@ impl MediaSource for CirclePairFisheye {
     fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
         Some(sensor_rows(&self.lenses, self.circle))
     }
+
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.attitude.track(&self.mp4)?.up()
+    }
 }
 
 /// The two lenses as [`MediaSource::sensor_rows`] gives them: each lens's image is its square
@@ -282,8 +290,12 @@ struct Attitude {
 
 impl Attitude {
     fn at(&self, mp4: &Mp4Source, t: Tick) -> Option<[[f64; 3]; 3]> {
+        self.track(mp4)?.at(t)
+    }
+
+    fn track(&self, mp4: &Mp4Source) -> Option<&AttitudeTrack> {
         let read = self.read.as_ref()?;
-        self.track.get_or_init(|| read(mp4)).as_ref()?.at(t)
+        self.track.get_or_init(|| read(mp4)).as_ref()
     }
 }
 
@@ -294,6 +306,8 @@ impl Attitude {
 pub struct AttitudeTrack {
     times: Vec<Tick>,
     rotations: Vec<[[f64; 3]; 3]>,
+    /// Which way is up in the record's world, when the camera said (its accelerometer).
+    up: Option<[f64; 3]>,
 }
 
 impl AttitudeTrack {
@@ -301,7 +315,19 @@ impl AttitudeTrack {
     pub fn new(mut samples: Vec<(Tick, [[f64; 3]; 3])>) -> Self {
         samples.sort_by_key(|s| s.0);
         let (times, rotations) = samples.into_iter().unzip();
-        Self { times, rotations }
+        Self { times, rotations, up: None }
+    }
+
+    /// The record, saying which way is up in its world (a unit vector, or None).
+    pub fn with_up(mut self, up: Option<[f64; 3]>) -> Self {
+        let n = up.map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+        self.up = up.zip(n).filter(|(_, n)| n.is_finite() && *n > 1e-9).map(|(u, n)| u.map(|v| v / n));
+        self
+    }
+
+    /// Which way is up in the record's world, when the camera said.
+    pub fn up(&self) -> Option<[f64; 3]> {
+        self.up
     }
 
     /// Where the camera faced at media time `t`: the turn between the two samples around `t`,

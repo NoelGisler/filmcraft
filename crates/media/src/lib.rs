@@ -326,6 +326,11 @@ pub trait MediaSource: Send + Sync {
     fn sensor_rows(&self) -> Option<SensorRows> {
         None
     }
+    /// Which way is up in the world frame [`Self::camera_attitude`] turns into, a unit vector,
+    /// from the camera's accelerometer. None when the media does not say.
+    fn world_up(&self) -> Option<[f64; 3]> {
+        None
+    }
 }
 
 /// The lenses a stitched 360° picture was made from, enough to tell which sensor row recorded a

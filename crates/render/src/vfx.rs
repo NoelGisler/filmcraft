@@ -101,6 +101,11 @@ pub trait FxEnv: Sync {
     fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
         None
     }
+    /// Which way is up in the world of [`FxEnv::camera_attitude`]
+    /// ([`filmcraft_media::MediaSource::world_up`]); None when the media does not say.
+    fn world_up(&self) -> Option<[f64; 3]> {
+        None
+    }
 }
 
 /// The environment of a track item being rendered by [`crate::item_layer`].
@@ -199,6 +204,9 @@ impl FxEnv for ItemEnv<'_> {
     }
     fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
         self.sources.source(self.item.item)?.sensor_rows()
+    }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.sources.source(self.item.item)?.world_up()
     }
     fn clip_seconds(&self) -> f64 {
         self.item.duration.seconds()
