@@ -155,8 +155,12 @@ pub struct FrameMotion {
     /// unit quaternion `[x, y, z, w]` taking the world into the body, like `attitude`.
     pub batch_us: Option<u64>,
     pub attitudes: Vec<[f64; 4]>,
-    /// The accelerometer at the frame, in g along the body's axes (field `3.2.10`, its fields
-    /// `2`–`4`): at rest it is gravity, which says which way is up.
+    /// The accelerometer at the frame, in g along the body's axes (the axes of
+    /// [`Self::attitude`]): at rest it is gravity, which says which way is up. The camera writes
+    /// it in field `3.2.10`, fields `2`–`4`, along axes of its own: body x is its field 4, body
+    /// y its field 3 and body z its field 2 reversed (the one turn under which gravity stays put
+    /// in the world over a handheld clip whose attitude turned 75°; the order of fields 2 and 3
+    /// is the less certain, as that clip mostly turned about the vertical).
     pub accel: Option<[f64; 3]>,
 }
 
@@ -191,7 +195,8 @@ pub fn parse_frame_motion(sample: &[u8]) -> Option<FrameMotion> {
     Some(m)
 }
 
-/// Three `f32` fields `2`–`4` as an acceleration in g; None when one is missing or it is not a
+/// Three `f32` fields `2`–`4` as an acceleration in g along the body's axes (see
+/// [`FrameMotion::accel`]); None when one is missing or it is not a
 /// plausible one (finite, under 16 g).
 fn accel(buf: &[u8]) -> Option<[f64; 3]> {
     let mut a = [None::<f64>; 3];
@@ -202,7 +207,7 @@ fn accel(buf: &[u8]) -> Option<[f64; 3]> {
             *slot = Some(f64::from(f32::from_bits(x)));
         }
     }
-    let a = [a[0]?, a[1]?, a[2]?];
+    let a = [a[2]?, a[1]?, -a[0]?];
     let n = a.iter().map(|v| v * v).sum::<f64>().sqrt();
     (n.is_finite() && n < 16.0).then_some(a)
 }
@@ -542,8 +547,8 @@ mod tests {
         let m = parse_frame_motion(&motion_sample(1_000_000, 999_500, &quats)).expect("motion");
         assert_eq!(m.frame_us, Some(1_000_000));
         assert_eq!(m.batch_us, Some(999_500));
-        // gravity, mostly along the body's z
-        assert!(m.accel.is_some_and(|a| a[2] < -0.9 && a[0].abs() < 0.2), "{:?}", m.accel);
+        // gravity, mostly along the camera's field 4, which is the body's x
+        assert!(m.accel.is_some_and(|a| a[0] < -0.9 && a[2].abs() < 0.2), "{:?}", m.accel);
         // the stream in its order, the one that is not a rotation left out
         assert_eq!(m.attitudes.len(), 3);
         assert!(m.attitudes[0][0] < m.attitudes[1][0] && m.attitudes[1][0] < m.attitudes[2][0], "{:?}", m.attitudes);
