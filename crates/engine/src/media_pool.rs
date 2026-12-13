@@ -751,7 +751,12 @@ impl MediaPool {
     /// that opens is never refused for its identity alone where `identify` lets it be unknown.
     pub(crate) fn open_file_recorded(&self, path: &str, services: &dyn Services, identify: Identify) -> Result<(SharedSource, FileRecord), MediaError> {
         let input = Input::open(path, services)?;
-        let src = self.open_input(path, input.clone())?;
+        // one part of a camera's spanned recording opens as the whole recording; the record
+        // stays the named part's, the file the item names
+        let src = match crate::spanned::open_spanned(path, services, |p| self.open_single_file(p, services)) {
+            Some(s) => s,
+            None => self.open_input(path, input.clone())?,
+        };
         Ok((src, input.record(identify)?))
     }
 
