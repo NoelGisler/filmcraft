@@ -4071,6 +4071,7 @@ dependencies = [
  "filmcraft-color",
  "filmcraft-dng",
  "filmcraft-frame",
+ "filmcraft-insta360",
  "filmcraft-isobmff",
  "filmcraft-matroska",
  "filmcraft-media",
@@ -4147,6 +4148,7 @@ dependencies = [
  "filmcraft-format",
  "filmcraft-frame",
  "filmcraft-geom",
+ "filmcraft-insta360",
  "filmcraft-interchange",
  "filmcraft-isobmff",
  "filmcraft-matroska",
@@ -4276,6 +4278,13 @@ dependencies = [
  "rayon",
  "tempfile",
  "wgpu",
+]
+
+[[package]]
+name = "filmcraft-insta360"
+version = "0.20.1"
+dependencies = [
+ "filmcraft-testkit",
 ]
 
 [[package]]

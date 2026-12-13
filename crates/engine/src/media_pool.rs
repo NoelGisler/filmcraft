@@ -734,6 +734,14 @@ impl MediaPool {
     /// Read and open a file through `services` (through its random-access reader when the host
     /// has one: containers then read only their index now and samples on demand).
     pub fn open_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
+        // one part of a camera's spanned recording opens as the whole recording
+        if let Some(s) = crate::spanned::open_spanned(path, services, |p| self.open_single_file(p, services)) {
+            return Ok(s);
+        }
+        self.open_single_file(path, services)
+    }
+
+    fn open_single_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
         self.open_input(path, Input::open(path, services)?)
     }
 
@@ -762,7 +770,14 @@ impl MediaPool {
     /// format without a streaming reader is read whole only up to [`PROBE_WHOLE_FILE_MAX`] bytes
     /// (#157). Hosts without random-access readers open the file as [`Self::open_file`] does.
     pub fn probe_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
-        let Some(r) = services.reader(path) else { return self.open_file(path, services) };
+        if let Some(s) = crate::spanned::open_spanned(path, services, |p| self.probe_single_file(p, services)) {
+            return Ok(s);
+        }
+        self.probe_single_file(path, services)
+    }
+
+    fn probe_single_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
+        let Some(r) = services.reader(path) else { return self.open_single_file(path, services) };
         let r = r.map_err(io_error)?;
         let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
         filmcraft_media::reader::open_reader_within(&file_name(path), r, &filmcraft_codecs::reader_openers(), &openers, PROBE_WHOLE_FILE_MAX)
