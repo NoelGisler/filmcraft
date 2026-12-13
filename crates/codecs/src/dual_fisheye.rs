@@ -1,0 +1,352 @@
+//! Dual-fisheye sources, whatever camera recorded them.
+//!
+//! A 360° camera with two back-to-back lenses writes its picture in one of two layouts:
+//!
+//! - two video tracks, one lens circle each ([`DualTrackFisheye`]: Insta360 INSV, DJI
+//!   Osmo 360 OSV);
+//! - one video track holding both circles side by side ([`CirclePairFisheye`]: the
+//!   low-resolution proxies, Insta360 LRV and DJI LRF).
+//!
+//! Both play as the stitched equirectangular picture when the camera's reader can say how
+//! its lenses project ([`FisheyeLens`]); without that, two tracks play side by side. The
+//! camera-specific parts (finding the file, reading the calibration, naming the format)
+//! live in each camera's module (`insta360`, `osv`); this module never names a camera, so
+//! another one needs only a reader that hands over its lenses.
+
+use std::sync::{Arc, Mutex};
+
+use filmcraft_frame::{AudioBuffer, Chroma, PixelData, Region, VideoFrame};
+use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
+use filmcraft_time::Tick;
+
+use crate::gop::GopCache;
+use crate::mp4::{Mp4Source, Mp4Video};
+use crate::stitch::{self, FisheyeLens, Stitch};
+use crate::CodecError;
+
+/// How a dual-track file's two lens circles are presented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FisheyeLayout {
+    /// The two fisheye circles side by side (the raw dual-fisheye layout).
+    SideBySide,
+    /// Stitched to equirectangular with the camera's calibration.
+    Equirect,
+}
+
+/// The two fisheye tracks of a dual-lens file, decoded and placed side by side or stitched.
+pub struct DualTrackFisheye {
+    mp4: Mp4Source,
+    info: MediaInfo,
+    /// The second video track (the right lens) and its own decode cache.
+    second: usize,
+    second_cache: GopCache,
+    /// The stitch mode: equirect when the camera gave a usable calibration.
+    layout: FisheyeLayout,
+    /// The calibration in pixels of the decoded circle, for the stitch (lens 0 = the
+    /// primary track = front).
+    lenses: Option<[FisheyeLens; 2]>,
+    /// The square lens circle size, to bake the maps.
+    circle: u32,
+    /// The baked remap, made on the first stitched frame (baking is ~100 ms).
+    stitch: Mutex<Option<(BakeKey, Arc<Stitch>)>>,
+    /// This source's seam history (the bake is shared, the history is not).
+    seam: stitch::SeamState,
+}
+
+impl DualTrackFisheye {
+    /// The dual-track source over `mp4`. `lenses` turns the decoded circle size into the
+    /// two lenses (front = the primary track first), or None when the camera gave no
+    /// usable calibration: the tracks then play side by side. `container` names the format.
+    /// Unsupported when the file is not two same-size video tracks, so the caller can leave
+    /// it to the plain MP4 opener.
+    pub(crate) fn new(mp4: Mp4Source, lenses: impl FnOnce(u32) -> Option<[FisheyeLens; 2]>, container: String) -> crate::Result<Self> {
+        let vtracks = mp4.vtracks.clone();
+        if vtracks.len() < 2 {
+            return Err(CodecError::Unsupported("not a dual-fisheye file".into()));
+        }
+        let (Some(a), Some(b)) = (mp4.info().video.clone(), mp4.track_video_size(vtracks[1])) else {
+            return Err(CodecError::Unsupported("dual-fisheye file without two video streams".into()));
+        };
+        if a.width != b.width || a.height != b.height || a.width == 0 || a.height == 0 {
+            return Err(CodecError::Unsupported("dual-fisheye tracks differ in size".into()));
+        }
+        let lenses = if a.width == a.height { lenses(a.width) } else { None };
+        let layout = if lenses.is_some() { FisheyeLayout::Equirect } else { FisheyeLayout::SideBySide };
+        let (vw, vh) = match &lenses {
+            Some(_) => stitch::equirect_size(a.width),
+            None => (a.width.saturating_add(b.width), a.height),
+        };
+        let mut video = a.clone();
+        video.width = vw;
+        video.height = vh;
+        video.bitrate = match (a.bitrate, b.bitrate) {
+            (Some(x), Some(y)) => x.checked_add(y),
+            (x, y) => x.or(y),
+        };
+        let mut info = mp4.info().clone();
+        info.video = Some(video);
+        info.container = container;
+        let second_cache = GopCache::new(mp4.explicit_color);
+        Ok(Self { mp4, info, second: vtracks[1], second_cache, layout, lenses, circle: a.width, stitch: Mutex::new(None), seam: stitch::SeamState::new() })
+    }
+
+    /// How the two circles are presented.
+    pub fn layout(&self) -> FisheyeLayout {
+        self.layout
+    }
+
+    fn second_frame(&self, t: Tick) -> crate::Result<Arc<VideoFrame>> {
+        let ti = self.second;
+        let ts = i64::from(self.mp4.file.tracks.get(ti).map(|x| x.timescale.max(1)).unwrap_or(1));
+        let late = filmcraft_media::cancel::catch_up().map(|m| (t - m).to_rational_round(1, ts));
+        self.second_cache.frame_late(&Mp4Video { src: &self.mp4, track: ti }, t.to_rational_round(1, ts), late)
+    }
+
+    /// Stitch two circles to equirect, baking the remap once (lazily, on the first frame).
+    fn stitch_frames(&self, left: &VideoFrame, right: &VideoFrame) -> Result<Arc<VideoFrame>, MediaError> {
+        let lenses = self.lenses.as_ref().ok_or_else(|| MediaError::Decode("equirect layout without calibration".into()))?;
+        let (w, h) = self.info.video.as_ref().map(|v| (v.width, v.height)).unwrap_or((0, 0));
+        stitch_pair(&self.stitch, &self.seam, lenses, self.circle, (w, h), left, right)
+    }
+}
+
+impl MediaSource for DualTrackFisheye {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+        let t = req.time.max(Tick::ZERO);
+        let left = self.mp4.video_at(t)?;
+        let right = self.second_frame(t)?;
+        match self.layout {
+            FisheyeLayout::Equirect => self.stitch_frames(&left, &right),
+            FisheyeLayout::SideBySide => hstack(&left, &right).ok_or_else(|| MediaError::Decode("dual-fisheye frames do not stack".into())),
+        }
+    }
+
+    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
+        self.mp4.audio(start, frames, sample_rate)
+    }
+
+    fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
+        self.mp4.audio_stream(stream, start, frames, sample_rate)
+    }
+}
+
+/// Which half of a [`CirclePairFisheye`] frame holds the front lens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontHalf {
+    Left,
+    Right,
+}
+
+/// One video track holding two lens circles side by side (a camera's low-resolution
+/// proxy), played as the stitched equirectangular picture so it can stand in for the
+/// full-resolution clip.
+pub struct CirclePairFisheye {
+    mp4: Mp4Source,
+    info: MediaInfo,
+    /// The calibration in pixels of one circle, lens 0 = front.
+    lenses: [FisheyeLens; 2],
+    /// The square circle size within the frame (half its width).
+    circle: u32,
+    /// Where the front lens's circle is.
+    front: FrontHalf,
+    /// The baked remap, made on the first stitched frame (baking is ~100 ms).
+    stitch: Mutex<Option<(BakeKey, Arc<Stitch>)>>,
+    /// This source's seam history (the bake is shared, the history is not).
+    seam: stitch::SeamState,
+}
+
+impl CirclePairFisheye {
+    /// The circle-pair source over `mp4`: one video track twice as wide as high. `lenses`
+    /// turns the circle size into the two lenses (front first); without them there is no
+    /// projection to stitch by and the file is left to the plain MP4 opener (Unsupported).
+    pub(crate) fn new(mp4: Mp4Source, lenses: impl FnOnce(u32) -> Option<[FisheyeLens; 2]>, front: FrontHalf, container: String) -> crate::Result<Self> {
+        if mp4.vtracks.len() != 1 {
+            return Err(CodecError::Unsupported("not a single-track circle pair".into()));
+        }
+        let Some(v) = mp4.info().video.clone() else {
+            return Err(CodecError::Unsupported("circle pair without a video stream".into()));
+        };
+        // the two circles fill the frame side by side: square, half its width each
+        let Some(circle) = v.width.checked_div(2) else { return Err(CodecError::Unsupported("circle-pair frame too small".into())) };
+        if circle < 8 || v.width % 2 != 0 || circle != v.height {
+            return Err(CodecError::Unsupported("frame is not a side-by-side circle pair".into()));
+        }
+        let Some(lenses) = lenses(circle) else {
+            return Err(CodecError::Unsupported("circle pair without a usable calibration".into()));
+        };
+        let (w, h) = stitch::equirect_size(circle);
+        let mut video = v.clone();
+        let mut info = mp4.info().clone();
+        video.width = w;
+        video.height = h;
+        info.video = Some(video);
+        info.container = container;
+        Ok(Self { mp4, info, lenses, circle, front, stitch: Mutex::new(None), seam: stitch::SeamState::new() })
+    }
+}
+
+impl MediaSource for CirclePairFisheye {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+        let t = req.time.max(Tick::ZERO);
+        let f = self.mp4.video_at(t)?;
+        let (cw, ch) = (f.width as usize, f.height as usize);
+        let Some(circle) = cw.checked_div(2) else { return Err(MediaError::Decode("circle-pair frame too small".into())) };
+        if circle != ch {
+            return Err(MediaError::Decode("frame is not a circle pair".into()));
+        }
+        let left = f.cropped(Region { x: 0, y: 0, w: circle, h: ch });
+        let right = f.cropped(Region { x: circle, y: 0, w: circle, h: ch });
+        let (front, rear) = match self.front {
+            FrontHalf::Left => (left, right),
+            FrontHalf::Right => (right, left),
+        };
+        let (ew, eh) = self.info.video.as_ref().map(|v| (v.width, v.height)).unwrap_or((0, 0));
+        stitch_pair(&self.stitch, &self.seam, &self.lenses, self.circle, (ew, eh), &front, &rear)
+    }
+
+    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
+        self.mp4.audio(start, frames, sample_rate)
+    }
+
+    fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
+        self.mp4.audio_stream(stream, start, frames, sample_rate)
+    }
+}
+
+/// Stitch two circles to equirect, baking the remap once (lazily, on the first
+/// frame) through the shared [`BAKES`] cache into `slot`. `lenses` are in pixels of
+/// the `circle`-pixel circles, in the order [`Stitch::apply`] wants them: `left` =
+/// lens 0 = front, `right` = lens 1 = rear. `out` is the equirectangular size to bake for.
+pub(crate) fn stitch_pair(
+    slot: &Mutex<Option<(BakeKey, Arc<Stitch>)>>,
+    seam: &stitch::SeamState,
+    lenses: &[FisheyeLens; 2],
+    circle: u32,
+    out: (u32, u32),
+    left: &VideoFrame,
+    right: &VideoFrame,
+) -> Result<Arc<VideoFrame>, MediaError> {
+    let key = BakeKey { lenses: *lenses, circle, out, chroma: left.chroma() };
+    let s = {
+        let mut g = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match g.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone()) {
+            Some(s) => s,
+            None => {
+                let s = cached_bake(key.clone()).ok_or_else(|| MediaError::Decode("could not bake the dual-fisheye stitch".into()))?;
+                *g = Some((key, s.clone()));
+                s
+            }
+        }
+    };
+    s.apply(seam, left, right).ok_or_else(|| MediaError::Decode("dual-fisheye stitch failed".into()))
+}
+
+/// What a baked remap depends on: the lenses, the circle size, the equirect output
+/// size and the chroma layout. Every part of one spanned recording bakes identically
+/// from these.
+#[derive(Clone, PartialEq)]
+pub(crate) struct BakeKey {
+    lenses: [FisheyeLens; 2],
+    circle: u32,
+    out: (u32, u32),
+    chroma: Chroma,
+}
+
+impl BakeKey {
+    fn bake(&self) -> Option<Arc<Stitch>> {
+        let (w, h) = (usize::try_from(self.out.0).ok()?, usize::try_from(self.out.1).ok()?);
+        Stitch::bake(&self.lenses, self.circle, w, h, self.chroma).map(Arc::new)
+    }
+}
+
+/// Recent bakes, as long as something still uses them. Playing a multi-part
+/// recording used to leave one ~240 MB remap set resident per part; every part
+/// of one recording bakes identically, so this cache hands one bake to all of
+/// them. Entries are `Weak`: a bake lives exactly as long as the sources
+/// referencing it, and once a recording is fully closed its entry dies here
+/// rather than pinning hundreds of megabytes until a capacity limit evicts it. A
+/// revisit after every holder is gone simply re-bakes (~1 s, amortised over the
+/// part it serves).
+static BAKES: Mutex<Vec<(BakeKey, std::sync::Weak<Stitch>)>> = Mutex::new(Vec::new());
+
+fn cached_bake(key: BakeKey) -> Option<Arc<Stitch>> {
+    let mut b = BAKES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    b.retain(|(_, w)| w.strong_count() > 0);
+    if let Some(i) = b.iter().position(|(k, _)| *k == key) {
+        let s = b[i].1.upgrade()?;
+        let e = b.remove(i);
+        b.insert(0, e);
+        return Some(s);
+    }
+    let s = key.bake()?;
+    b.insert(0, (key, std::sync::Arc::downgrade(&s)));
+    Some(s)
+}
+
+/// Two same-height frames side by side: planar for planar (lossless) when the
+/// join is chroma-aligned, RGBA otherwise.
+pub(crate) fn hstack(a: &VideoFrame, b: &VideoFrame) -> Option<Arc<VideoFrame>> {
+    if a.height != b.height || a.width == 0 || b.width == 0 {
+        return None;
+    }
+    let (w, h) = (a.width.checked_add(b.width)?, a.height);
+    let (wu, hu) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
+    let (au, bu) = (usize::try_from(a.width).ok()?, usize::try_from(b.width).ok()?);
+    let out = match (&a.data, &b.data) {
+        (PixelData::Yuv8 { planes: pa, chroma: ca, .. }, PixelData::Yuv8 { planes: pb, chroma: cb, .. }) if ca == cb && chroma_join_ok(wu, hu, au, *ca) => {
+            let (sw, sh) = ca.shifts();
+            let mut planes = Vec::new();
+            for (i, (x, y)) in pa.iter().zip(pb.iter()).enumerate() {
+                // luma (plane 0) is full size; chroma is subsampled by the format's shifts
+                let (sw, sh) = if i == 0 { (0, 0) } else { (sw, sh) };
+                let (iw, ih) = (wu >> sw, hu >> sh);
+                let (aw, bw) = (au >> sw, bu >> sw);
+                let mut o = vec![0u8; iw.checked_mul(ih)?];
+                for r in 0..ih {
+                    let (ra, rb) = (x.get(r * aw..r * aw + aw)?, y.get(r * bw..r * bw + bw)?);
+                    let row = r.checked_mul(iw)?;
+                    o[row..row + aw].copy_from_slice(ra);
+                    o[row + aw..row + iw].copy_from_slice(rb);
+                }
+                planes.push(Arc::new(o));
+            }
+            let [y, u, v] = <[Arc<Vec<u8>>; 3]>::try_from(planes).ok()?;
+            VideoFrame { width: w, height: h, data: PixelData::Yuv8 { planes: [y, u, v], chroma: *ca, alpha: None }, color: a.color, par: (1, 1), pts: a.pts }
+        }
+        _ => {
+            let (ra, rb) = (a.to_rgba8(), b.to_rgba8());
+            let (aw, bw) = (au * 4, bu * 4);
+            let mut o = vec![0u8; wu.checked_mul(hu)?.checked_mul(4)?];
+            for r in 0..hu {
+                let (sa, sb) = (r * aw, r * bw);
+                let row = r * wu * 4;
+                let (da, db) = (row, row + aw);
+                o[da..db].copy_from_slice(ra.get(sa..sa + aw)?);
+                o[db..db + bw].copy_from_slice(rb.get(sb..sb + bw)?);
+            }
+            VideoFrame::rgba8(w, h, o)
+        }
+    };
+    Some(Arc::new(out.with_pts(a.pts)))
+}
+
+/// Whether the planar `hstack` can copy chroma exactly: on every axis the
+/// format subsamples, a half width must divide evenly into whole chroma columns,
+/// so the halves' `width >> shift` equals each source's true (rounding-up) chroma
+/// width and the two together fill the joined row, and the joined height must
+/// divide evenly into whole chroma ROWS, or the `height >> shift` the copy spans
+/// would leave the last two luma picture rows of the output without a chroma row
+/// of their own. Odd sizes fall through to the RGBA path instead of panicking in
+/// `copy_from_slice` (width) or emitting a short plane (height).
+fn chroma_join_ok(wu: usize, hu: usize, au: usize, chroma: Chroma) -> bool {
+    let (sx, sy) = chroma.shifts();
+    (sx == 0 || (wu & 1 == 0 && au & 1 == 0)) && (sy == 0 || (wu & 1 == 0 && hu & 1 == 0))
+}
