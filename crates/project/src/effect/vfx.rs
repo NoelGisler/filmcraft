@@ -252,6 +252,12 @@ pub(super) fn reframes() -> Vec<EffectDef> {
             fs("roll", "Roll", 0.0, (-180.0, 180.0), (-180.0, 180.0), "°", 1),
             fs("fov", "FOV Control", 88.0, (20.0, 150.0), (20.0, 150.0), "°", 1),
             fs("distortion", "Distortion Control", 0.95, (0.0, 1.0), (0.0, 1.0), "", 2),
+            // Recordings that carry the camera's gyroscope record (Osmo 360) can be turned back
+            // against the camera's own motion. Smoothing is how many seconds of motion are
+            // averaged into the direction the view follows: short keeps deliberate turns, long
+            // calms more, and 0 holds the world still from the clip's first frame.
+            fixed(b("stabilize", "Stabilize", false)),
+            fixed(fs("stabilize_smoothing", "Stabilize Smoothing", 1.0, (0.0, 10.0), (0.0, 5.0), "s", 1)),
         ],
     )]
 }

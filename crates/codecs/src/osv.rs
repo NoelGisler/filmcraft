@@ -17,7 +17,7 @@ use std::sync::Arc;
 use filmcraft_media::{MediaError, SharedSource};
 
 use crate::CodecError;
-use crate::dual_fisheye::{CirclePairFisheye, DualTrackFisheye, FrontHalf};
+use crate::dual_fisheye::{AttitudeReader, AttitudeTrack, CirclePairFisheye, DualTrackFisheye, FrontHalf};
 use crate::mp4::Mp4Source;
 use crate::stitch::{FisheyeLens, FisheyeProjection};
 
@@ -27,9 +27,14 @@ pub type OsvSource = DualTrackFisheye;
 /// An Osmo 360 proxy: one track holding both circles, stitched like its OSV.
 pub type LrfSource = CirclePairFisheye;
 
+/// The camera's metadata track: its first `djmd` track.
+fn meta_track(mp4: &Mp4Source) -> Option<usize> {
+    mp4.file.tracks.iter().position(|t| t.entries.first().is_some_and(|e| &e.format.0 == b"djmd") || t.handler_name == "CAM meta")
+}
+
 /// The camera metadata of `mp4`: the first sample of its first `djmd` track, read.
 fn camera_meta(mp4: &Mp4Source) -> Option<filmcraft_osmo360::Meta> {
-    let ti = mp4.file.tracks.iter().position(|t| t.entries.first().is_some_and(|e| &e.format.0 == b"djmd") || t.handler_name == "CAM meta")?;
+    let ti = meta_track(mp4)?;
     let first = mp4.file.tracks.get(ti)?.samples.first()?;
     if first.size as usize > filmcraft_osmo360::MAX_SAMPLE {
         return None;
@@ -75,6 +80,37 @@ fn lenses_for(meta: Option<&filmcraft_osmo360::Meta>, circle: u32) -> Option<[Fi
     Some([lens(&a), lens(&b)])
 }
 
+/// The most attitude samples read from one file: a frame each, so ten hours at 60 fps.
+const MAX_ATTITUDE_SAMPLES: usize = 2_160_000;
+
+/// Reads the camera's attitude from every sample of its metadata track: the body's attitude
+/// each frame ([`filmcraft_osmo360::parse_frame_attitude`]) turned into the stitched sphere's
+/// frame, which is the front lens's nominal mount in the body (as [`lenses_for`] sets it up).
+fn attitude_reader(meta: Option<&filmcraft_osmo360::Meta>) -> Option<AttitudeReader> {
+    let [front, _] = meta?.lenses?;
+    let sphere_to_body = nominal(&front.rotation());
+    Some(Box::new(move |mp4: &Mp4Source| {
+        let ti = meta_track(mp4)?;
+        let track = mp4.file.tracks.get(ti)?;
+        let ts = i64::from(track.timescale);
+        if ts <= 0 || track.samples.len() > MAX_ATTITUDE_SAMPLES {
+            return None;
+        }
+        let first = track.samples.first()?.pts;
+        let samples: Vec<_> = (0..track.samples.len())
+            .filter(|&i| track.samples.get(i).is_some_and(|s| s.size as usize <= filmcraft_osmo360::MAX_SAMPLE))
+            .filter_map(|i| {
+                let q = filmcraft_osmo360::parse_frame_attitude(&mp4.read(ti, i).ok()?)?;
+                let pts = track.samples.get(i)?.pts.checked_sub(first)?;
+                // the quaternion takes world directions into the body; its transpose takes the body to the world
+                let body_to_world = transpose(&filmcraft_osmo360::Lens { orientation: q, ..front }.rotation());
+                Some((filmcraft_time::Tick::from_rational(pts, 1, ts), crate::stitch::mat_mul(&body_to_world, &sphere_to_body)))
+            })
+            .collect();
+        (!samples.is_empty()).then(|| AttitudeTrack::new(samples))
+    }))
+}
+
 /// The format's name in the clip's information.
 fn container(meta: Option<&filmcraft_osmo360::Meta>, kind: &str) -> String {
     match meta.and_then(|m| m.model.as_deref()) {
@@ -90,7 +126,11 @@ pub fn open_osv(name: &str, reader: filmcraft_media::SharedReader) -> crate::Res
     let mp4 = Mp4Source::open_reader(name, reader)?;
     let meta = camera_meta(&mp4);
     let label = container(meta.as_ref(), "OSV");
-    DualTrackFisheye::new(mp4, |circle| lenses_for(meta.as_ref(), circle), label)
+    let source = DualTrackFisheye::new(mp4, |circle| lenses_for(meta.as_ref(), circle), label)?;
+    Ok(match attitude_reader(meta.as_ref()) {
+        Some(read) => source.with_attitude(read),
+        None => source,
+    })
 }
 
 /// Open an LRF, the low-resolution proxy the camera writes beside an OSV: one track holding
@@ -99,7 +139,11 @@ pub fn open_lrf(name: &str, reader: filmcraft_media::SharedReader) -> crate::Res
     let mp4 = Mp4Source::open_reader(name, reader)?;
     let meta = camera_meta(&mp4);
     let label = container(meta.as_ref(), "LRF");
-    CirclePairFisheye::new(mp4, |circle| lenses_for(meta.as_ref(), circle), FrontHalf::Left, label)
+    let source = CirclePairFisheye::new(mp4, |circle| lenses_for(meta.as_ref(), circle), FrontHalf::Left, label)?;
+    Ok(match attitude_reader(meta.as_ref()) {
+        Some(read) => source.with_attitude(read),
+        None => source,
+    })
 }
 
 fn has_ext(name: &str, ext: &str) -> bool {

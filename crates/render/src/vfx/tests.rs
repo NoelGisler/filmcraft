@@ -1009,6 +1009,92 @@ impl FxEnv for SeqEnv {
     }
 }
 
+/// A clip whose camera turned: its attitude record says the camera faced `yaw` degrees
+/// further round now than at the clip's start (1 s ago).
+struct TurnedCamera {
+    base: SeqEnv,
+    yaw: f64,
+}
+
+impl FxEnv for TurnedCamera {
+    fn frame(&self, dt: f64, upto: &EffectInstance) -> Option<Image> {
+        self.base.frame(dt, upto)
+    }
+    fn source_frame(&self, dt: f64, scale: f32) -> Option<Image> {
+        self.base.source_frame(dt, scale)
+    }
+    fn track(&self, index: usize) -> Option<Image> {
+        self.base.track(index)
+    }
+    fn layer_to_output(&self) -> Affine {
+        self.base.layer_to_output()
+    }
+    fn clip_seconds(&self) -> f64 {
+        5.0
+    }
+    fn clip_offset(&self) -> f64 {
+        1.0
+    }
+    fn frame_rate(&self) -> f64 {
+        24.0
+    }
+    fn media_timecode(&self) -> String {
+        String::new()
+    }
+    fn file_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_size(&self) -> (u32, u32) {
+        self.base.seq
+    }
+    fn source_size(&self) -> (u32, u32) {
+        self.base.seq
+    }
+    fn clip_key(&self) -> u64 {
+        1
+    }
+    fn camera_attitude(&self, dt: f64) -> Option<[[f64; 3]; 3]> {
+        // turning steadily from the clip's start (dt = -1) to now (dt = 0), about the vertical
+        let a = (self.yaw * (1.0 + dt)).to_radians();
+        let (s, c) = a.sin_cos();
+        Some([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+    }
+}
+
+/// Stabilize turns the view back by the camera's own turn: with the world held still (Smoothing
+/// 0) a camera that turned 90° shows what the unturned camera showed 90° round, and off it
+/// changes nothing.
+#[test]
+fn stabilize_turns_the_view_back_against_the_camera() {
+    let eq = picture(64, 36);
+    let base = || SeqEnv { m: Affine::IDENTITY, seq: (64, 36), scale: 1.0 };
+    let env = TurnedCamera { base: base(), yaw: 90.0 };
+    let with = |e: &EffectInstance| {
+        let mut c = cx();
+        c.env = Some(&env);
+        run("vr_insta360_reframe", e, &eq, &c)
+    };
+    let plain = inst("vr_insta360_reframe");
+    let mut steady = inst("vr_insta360_reframe");
+    set(&mut steady, "stabilize", ParamValue::Bool(true));
+    setf(&mut steady, "stabilize_smoothing", 0.0);
+    let (off, on) = (with(&plain), with(&steady));
+    let alone = run("vr_insta360_reframe", &plain, &eq, &cx());
+    assert!(off.px.iter().zip(&alone.px).all(|(a, b)| (a - b).abs() < 1e-5), "off, the record changes nothing");
+    // the steadied view is the plain view turned a quarter round: pan ±90 shows it
+    let turned = |pan: f64| {
+        let mut e = inst("vr_insta360_reframe");
+        setf(&mut e, "pan", pan);
+        run("vr_insta360_reframe", &e, &eq, &cx())
+    };
+    let diff = |a: &Image, b: &Image| a.px.iter().zip(&b.px).map(|(x, y)| (x - y).abs()).sum::<f32>();
+    let best = diff(&on, &turned(90.0)).min(diff(&on, &turned(-90.0)));
+    assert!(best < diff(&on, &off) * 0.1, "a quarter turn back: {best} against {}", diff(&on, &off));
+}
+
 #[test]
 fn insta360_resolution_measures_the_window_in_sequence_pixels() {
     // The 1080P choices must cut their window in the SEQUENCE's pixels, not the working layer's:

@@ -312,6 +312,14 @@ pub trait MediaSource: Send + Sync {
     fn reel(&self) -> Option<String> {
         None
     }
+    /// Which way the camera faced when it recorded the frame at media time `t`, from its
+    /// gyroscope: the rotation (rows by columns) taking a direction in the picture's own sphere
+    /// (x right, y down, z forward, as an equirectangular frame maps longitude and latitude) to a
+    /// fixed world frame. Stabilizing a 360° picture turns it back by this. None for media that
+    /// records none (everything but the stitched 360° recordings that carry it).
+    fn camera_attitude(&self, _t: Tick) -> Option<[[f64; 3]; 3]> {
+        None
+    }
 }
 
 /// Longest reel name kept, in characters (a damaged file can name one of any size).

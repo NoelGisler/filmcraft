@@ -91,6 +91,11 @@ pub trait FxEnv: Sync {
     fn sphere_source(&self) -> Option<&Image> {
         None
     }
+    /// Which way the camera faced for the frame the clip shows `dt` timeline seconds from now
+    /// ([`filmcraft_media::MediaSource::camera_attitude`]); None for media without a record.
+    fn camera_attitude(&self, _dt: f64) -> Option<[[f64; 3]; 3]> {
+        None
+    }
 }
 
 /// The environment of a track item being rendered by [`crate::item_layer`].
@@ -182,6 +187,10 @@ impl FxEnv for ItemEnv<'_> {
     }
     fn sphere_source(&self) -> Option<&Image> {
         self.sphere.as_ref()
+    }
+    fn camera_attitude(&self, dt: f64) -> Option<[[f64; 3]; 3]> {
+        let t = self.t + Tick::from_seconds_f64(if dt.is_finite() { dt.clamp(-3600.0, 3600.0) } else { 0.0 });
+        self.sources.source(self.item.item)?.camera_attitude(self.item.source_time_at(t))
     }
     fn clip_seconds(&self) -> f64 {
         self.item.duration.seconds()

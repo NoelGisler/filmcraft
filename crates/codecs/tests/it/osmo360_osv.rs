@@ -61,5 +61,13 @@ fn real_osv_and_lrf_stitch_to_equirect() {
         let fd = a.frame_rate().frame_duration();
         assert!((a.duration - b.duration).0.abs() <= fd.0, "durations differ: {:?} vs {:?}", a.duration, b.duration);
         assert!(proxy.info().video.as_ref().map(|v| v.width) < main.info().video.as_ref().map(|v| v.width), "the proxy is smaller");
+        assert!(proxy.camera_attitude(Default::default()).is_some(), "the proxy carries the gyroscope record too");
     }
+    // The camera's attitude record: a rotation every frame, and it moves when the camera does.
+    let first = main.camera_attitude(Default::default()).expect("attitude at the start");
+    let det = first[0][0] * (first[1][1] * first[2][2] - first[1][2] * first[2][1]) - first[0][1] * (first[1][0] * first[2][2] - first[1][2] * first[2][0])
+        + first[0][2] * (first[1][0] * first[2][1] - first[1][1] * first[2][0]);
+    assert!((det - 1.0).abs() < 1e-3, "a rotation: det {det}");
+    let last = main.camera_attitude(main.info().duration).expect("attitude at the end");
+    assert!(first != last, "a handheld clip's attitude changes");
 }

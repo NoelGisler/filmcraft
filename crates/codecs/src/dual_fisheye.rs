@@ -13,7 +13,7 @@
 //! live in each camera's module (`insta360`, `osv`); this module never names a camera, so
 //! another one needs only a reader that hands over its lenses.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use filmcraft_frame::{AudioBuffer, Chroma, PixelData, Region, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
@@ -51,6 +51,7 @@ pub struct DualTrackFisheye {
     stitch: Mutex<Option<(BakeKey, Arc<Stitch>)>>,
     /// This source's seam history (the bake is shared, the history is not).
     seam: stitch::SeamState,
+    attitude: Attitude,
 }
 
 impl DualTrackFisheye {
@@ -87,7 +88,24 @@ impl DualTrackFisheye {
         info.video = Some(video);
         info.container = container;
         let second_cache = GopCache::new(mp4.explicit_color);
-        Ok(Self { mp4, info, second: vtracks[1], second_cache, layout, lenses, circle: a.width, stitch: Mutex::new(None), seam: stitch::SeamState::new() })
+        Ok(Self {
+            mp4,
+            info,
+            second: vtracks[1],
+            second_cache,
+            layout,
+            lenses,
+            circle: a.width,
+            stitch: Mutex::new(None),
+            seam: stitch::SeamState::new(),
+            attitude: Attitude::default(),
+        })
+    }
+
+    /// The source reading the camera's attitude record with `read` when it is first asked for.
+    pub(crate) fn with_attitude(mut self, read: AttitudeReader) -> Self {
+        self.attitude.read = Some(read);
+        self
     }
 
     /// How the two circles are presented.
@@ -132,6 +150,10 @@ impl MediaSource for DualTrackFisheye {
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.mp4.audio_stream(stream, start, frames, sample_rate)
     }
+
+    fn camera_attitude(&self, t: Tick) -> Option<[[f64; 3]; 3]> {
+        self.attitude.at(&self.mp4, t)
+    }
 }
 
 /// Which half of a [`CirclePairFisheye`] frame holds the front lens.
@@ -157,6 +179,7 @@ pub struct CirclePairFisheye {
     stitch: Mutex<Option<(BakeKey, Arc<Stitch>)>>,
     /// This source's seam history (the bake is shared, the history is not).
     seam: stitch::SeamState,
+    attitude: Attitude,
 }
 
 impl CirclePairFisheye {
@@ -185,7 +208,13 @@ impl CirclePairFisheye {
         video.height = h;
         info.video = Some(video);
         info.container = container;
-        Ok(Self { mp4, info, lenses, circle, front, stitch: Mutex::new(None), seam: stitch::SeamState::new() })
+        Ok(Self { mp4, info, lenses, circle, front, stitch: Mutex::new(None), seam: stitch::SeamState::new(), attitude: Attitude::default() })
+    }
+
+    /// The source reading the camera's attitude record with `read` when it is first asked for.
+    pub(crate) fn with_attitude(mut self, read: AttitudeReader) -> Self {
+        self.attitude.read = Some(read);
+        self
     }
 }
 
@@ -218,6 +247,64 @@ impl MediaSource for CirclePairFisheye {
 
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.mp4.audio_stream(stream, start, frames, sample_rate)
+    }
+
+    fn camera_attitude(&self, t: Tick) -> Option<[[f64; 3]; 3]> {
+        self.attitude.at(&self.mp4, t)
+    }
+}
+
+/// Reads a camera's attitude record from its file: the camera-specific half of [`Attitude`].
+pub(crate) type AttitudeReader = Box<dyn Fn(&Mp4Source) -> Option<AttitudeTrack> + Send + Sync>;
+
+/// A source's attitude record, read on first use (a long recording holds one sample per frame,
+/// and most uses of the source never ask).
+#[derive(Default)]
+struct Attitude {
+    read: Option<AttitudeReader>,
+    track: OnceLock<Option<AttitudeTrack>>,
+}
+
+impl Attitude {
+    fn at(&self, mp4: &Mp4Source, t: Tick) -> Option<[[f64; 3]; 3]> {
+        let read = self.read.as_ref()?;
+        self.track.get_or_init(|| read(mp4)).as_ref()?.at(t)
+    }
+}
+
+/// Where the camera faced over a recording: one rotation per sample of its gyroscope record,
+/// in media time, each taking the stitched sphere's directions into a fixed world frame (see
+/// [`MediaSource::camera_attitude`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttitudeTrack {
+    times: Vec<Tick>,
+    rotations: Vec<[[f64; 3]; 3]>,
+}
+
+impl AttitudeTrack {
+    /// The record from `(time, rotation)` samples, in any order.
+    pub fn new(mut samples: Vec<(Tick, [[f64; 3]; 3])>) -> Self {
+        samples.sort_by_key(|s| s.0);
+        let (times, rotations) = samples.into_iter().unzip();
+        Self { times, rotations }
+    }
+
+    /// The sample nearest media time `t` (the camera writes one per frame), None when empty.
+    pub fn at(&self, t: Tick) -> Option<[[f64; 3]; 3]> {
+        let i = self.times.partition_point(|&s| s <= t);
+        let best = match (i.checked_sub(1), (i < self.times.len()).then_some(i)) {
+            (Some(a), Some(b)) => {
+                if (t - self.times[a]).0.abs() <= (self.times[b] - t).0.abs() {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        self.rotations.get(best).copied()
     }
 }
 

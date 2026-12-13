@@ -124,6 +124,37 @@ pub fn parse_camera_meta(sample: &[u8]) -> Result<Meta, String> {
     Ok(meta)
 }
 
+/// The camera body's attitude in one per-frame `djmd` sample (field `3.2.9`): a unit
+/// quaternion `[x, y, z, w]` that takes directions in a fixed world frame into the camera body
+/// (the frame the lens orientations are given in), sampled at the frame. The camera writes one
+/// per video frame from its gyroscope, which is what stabilizing the picture needs. None when
+/// the sample carries none, or carries one that is not a rotation.
+pub fn parse_frame_attitude(sample: &[u8]) -> Option<[f64; 4]> {
+    if sample.len() > MAX_SAMPLE {
+        return None;
+    }
+    let quat = sub(sub(sub(sample, 3)?, 2)?, 9)?;
+    let mut q = [None::<f64>; 4];
+    for f in Fields::new(quat) {
+        if let (n @ 1..=4, Value::Fixed32(x)) = (f.number, f.value)
+            && let Some(slot) = q.get_mut(n as usize - 1)
+        {
+            *slot = Some(f64::from(f32::from_bits(x)));
+        }
+    }
+    let q = [q[0]?, q[1]?, q[2]?, q[3]?];
+    let n = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (n.is_finite() && (n - 1.0).abs() < 0.01).then(|| q.map(|v| v / n))
+}
+
+/// The first length-delimited field `n` of the message `buf`.
+fn sub(buf: &[u8], n: u64) -> Option<&[u8]> {
+    Fields::new(buf).find_map(|f| match f.value {
+        Value::Bytes(b) if f.number == n => Some(b),
+        _ => None,
+    })
+}
+
 /// One lens message, when it holds every number a stitch needs and they are usable.
 fn lens_from(buf: &[u8]) -> Option<Lens> {
     let mut v = [None::<f64>; 12];
@@ -363,18 +394,38 @@ mod tests {
     }
 
     /// Every single-byte change and every truncation of a good sample parses without a panic.
+    fn frame_sample(quat: [f32; 4]) -> Vec<u8> {
+        let q: Vec<u8> = quat.iter().enumerate().flat_map(|(i, v)| f32_field(i as u32 + 1, *v)).collect();
+        // the frame's other fields come first, as the camera writes them
+        let mut stream = f32_field(5, 1.0);
+        stream.extend(bytes(9, &q));
+        bytes(3, &bytes(2, &stream))
+    }
+
+    #[test]
+    fn reads_the_attitude_of_a_frame() {
+        let q = parse_frame_attitude(&frame_sample([0.28, 0.05, -0.02, 0.958])).expect("attitude");
+        assert!((q.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() < 1e-9, "normalised: {q:?}");
+        assert!(q[0] > 0.2 && q[3] > 0.9, "{q:?}");
+        // not a rotation, or not there at all
+        assert_eq!(parse_frame_attitude(&frame_sample([2.0, 0.0, 0.0, 0.0])), None);
+        assert_eq!(parse_frame_attitude(&sample()), None);
+        assert_eq!(parse_frame_attitude(&[]), None);
+    }
+
     #[test]
     fn hostile_mutations_never_panic() {
-        let good = sample();
-        for i in 0..good.len() {
-            for v in [0x00u8, 0x7f, 0x80, 0xff, good[i] ^ 0x08] {
-                let mut b = good.clone();
-                b[i] = v;
-                let r = std::panic::catch_unwind(|| parse_camera_meta(&b));
-                assert!(r.is_ok(), "panic with byte {i} = {v:#x}");
+        for good in [sample(), frame_sample([0.28, 0.05, -0.02, 0.958])] {
+            for i in 0..good.len() {
+                for v in [0x00u8, 0x7f, 0x80, 0xff, good[i] ^ 0x08] {
+                    let mut b = good.clone();
+                    b[i] = v;
+                    let r = std::panic::catch_unwind(|| (parse_camera_meta(&b), parse_frame_attitude(&b)));
+                    assert!(r.is_ok(), "panic with byte {i} = {v:#x}");
+                }
+                let r = std::panic::catch_unwind(|| (parse_camera_meta(&good[..i]), parse_frame_attitude(&good[..i])));
+                assert!(r.is_ok(), "panic truncated at {i}");
             }
-            let r = std::panic::catch_unwind(|| parse_camera_meta(&good[..i]));
-            assert!(r.is_ok(), "panic truncated at {i}");
         }
     }
 }

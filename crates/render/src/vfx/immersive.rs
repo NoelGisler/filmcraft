@@ -468,6 +468,12 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             // rotation, so a positive Pan reveals content at negative longitude and a positive
             // Tilt looks up (toward positive latitude), matching the plugins.
             let r = transpose(rotation(pitch, yaw, roll));
+            // Stabilize turns the aim against the camera's own motion: the view is aimed in the
+            // steadied sphere and then carried into the picture's.
+            let r = match steadying(e, cx) {
+                Some(k) => mmul(k, r),
+                None => r,
+            };
             // The radial blend weight between rectilinear (0) and fisheye/equidistant (1):
             // The vendor plugin's Distortion Control sweeps its Projection mode's range, No Distortion
             // rectilinear→half and Distortion half→full, so it works in both.
@@ -542,6 +548,78 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
         }
         _ => {}
     }
+}
+
+/// Most attitude samples averaged for one frame's steadied direction.
+const STEADY_SAMPLES: usize = 61;
+
+/// Sphere Reframe's Stabilize: the turn taking directions of the steadied sphere into the
+/// picture's own, from the camera's attitude record. The steadied sphere follows the camera's
+/// attitude averaged over Stabilize Smoothing seconds around now, so the shake under that
+/// time is turned back and slower deliberate turns still come through; Smoothing 0 holds it
+/// on the attitude at the clip's first frame. None when Stabilize is off or the media carries
+/// no record.
+fn steadying(e: &EffectInstance, cx: &FxCtx) -> Option<M3> {
+    if !bv(e, "stabilize") {
+        return None;
+    }
+    let env = cx.env?;
+    let now = env.camera_attitude(0.0)?;
+    let span = fix(fv(e, "stabilize_smoothing", cx) as f64, 1.0).clamp(0.0, 10.0);
+    let target = if span <= 0.0 {
+        env.camera_attitude(-env.clip_offset())?
+    } else {
+        let fps = fix(env.frame_rate(), 30.0).clamp(1.0, 240.0);
+        let n = ((span * fps).round() as usize).clamp(2, STEADY_SAMPLES);
+        let samples: Vec<M3> = (0..n).filter_map(|i| env.camera_attitude(span * (i as f64 / (n - 1) as f64 - 0.5))).collect();
+        mean_rotation(&samples)?
+    };
+    Some(mmul(transpose(now), target))
+}
+
+/// The rotation's unit quaternion `[x, y, z, w]`.
+fn quat_of(m: &M3) -> [f64; 4] {
+    let tr = m[0][0] + m[1][1] + m[2][2];
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [(m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, 0.25 * s]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+        [0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s, (m[2][1] - m[1][2]) / s]
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+        [(m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s, (m[0][2] - m[2][0]) / s]
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+        [(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s]
+    };
+    let n = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if n > 1e-12 { q.map(|v| v / n) } else { [0.0, 0.0, 0.0, 1.0] }
+}
+
+/// The rotation of a unit quaternion `[x, y, z, w]`.
+fn rot_of([x, y, z, w]: [f64; 4]) -> M3 {
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ]
+}
+
+/// The mean of nearby rotations: their quaternions summed on one side of the sphere of
+/// quaternions (q and −q are the same turn), normalised. None for none, or a degenerate sum.
+fn mean_rotation(ms: &[M3]) -> Option<M3> {
+    let first = quat_of(ms.first()?);
+    let mut sum = [0.0; 4];
+    for m in ms {
+        let q = quat_of(m);
+        let sign = if q.iter().zip(&first).map(|(a, b)| a * b).sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+        for (s, v) in sum.iter_mut().zip(q) {
+            *s += sign * v;
+        }
+    }
+    let n = sum.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (n.is_finite() && n > 1e-9).then(|| rot_of(sum.map(|v| v / n)))
 }
 
 /// A parameter value that must survive NaN/inf from hostile project files.
