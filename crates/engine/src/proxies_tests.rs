@@ -3141,6 +3141,8 @@ fn undoing_an_edit_after_a_read_landed_over_a_copy_takes_the_read_not_the_copy()
         "the undo takes the read that landed, not the copy's older one"
     );
     assert!(m.proxy_is_stale(), "the undo leaves the read's file current, not the copy's");
+}
+
 /// Importing an Insta360 recording whose camera wrote its LRV proxy chain beside it
 /// attaches the LRVs as the item's proxy, and toggling proxies then plays the
 /// recording from them (the same sphere, at proxy resolution).

@@ -354,6 +354,8 @@ mod tests {
                 offline: false,
                 proxy: None,
                 identity: None,
+                last_read: None,
+                proxy_made_from: None,
             })),
             None,
         );
@@ -385,6 +387,8 @@ mod tests {
                 offline: false,
                 proxy: proxy.map(|path| filmcraft_project::MediaRef::File { path }),
                 identity: None,
+                last_read: None,
+                proxy_made_from: None,
             })),
             None,
         );
@@ -458,7 +462,7 @@ mod tests {
         let (p, item) = proj_with(&part_path(54), None, info);
         let monitor = pool.full_res_source(&p, item, &host).expect("joined");
         assert!(monitor.info().container.ends_with("(spanned)"));
-        let job = pool.own_source(&p, item, &host).expect("the job gets its own copy");
+        let job = pool.own_source(&p, item, &host, pool.last_change()).expect("the job gets its own copy").source;
         assert!(job.info().container.ends_with("(spanned)"), "export must see the whole recording the monitors show");
         let t = filmcraft_time::FrameRate::FPS_25.tick_of(3);
         assert_eq!(

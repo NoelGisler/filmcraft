@@ -274,6 +274,7 @@ pub fn analyze_stabilizer(
         layer_size: crate::output_size(seq, 1.0),
         layer_to_output: Affine::IDENTITY,
         tc: "",
+        sphere: None,
     };
     temporal::stabilizer_path_with(&env, 0.0, method, detailed, on_frame)
 }

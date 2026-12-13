@@ -521,20 +521,18 @@ impl Mp4Source {
     /// track of a dual-lens container; the primary one is in [`MediaInfo::video`]).
     pub(crate) fn track_video_size(&self, ti: usize) -> Option<VideoStreamInfo> {
         let t = self.file.tracks.get(ti)?;
-        let entry = t.entries.first()?;
+        let entry = t.decoded_entry()?;
         let vp = entry.video.clone().unwrap_or_default();
         let (w, h) = (if vp.width > 0 { vp.width as u32 } else { t.width }, if vp.height > 0 { vp.height as u32 } else { t.height });
         let (w, h) = match crate::hw::NalStreamInfo::from_entry(entry) {
             Some(Ok(n)) if n.crop.2 > 0 && n.crop.3 > 0 => (n.crop.2, n.crop.3),
             _ => (w, h),
         };
-        let mut durs: Vec<u32> = t.samples.iter().take(240).map(|s| s.duration).collect();
-        durs.sort_unstable();
-        let d = durs.get(durs.len() / 2).copied().unwrap_or(1).max(1);
-        let rate = FrameRate::from_f64(t.timescale as f64 / f64::from(d));
-        let rate = if rate.num > 0 && rate.den > 0 { rate } else { FrameRate::default() };
+        let rate = nominal_rate(t.timescale, &t.samples).unwrap_or_default();
         let bitrate = (t.samples.iter().map(|s| s.size as u64).sum::<u64>() * 8 * u64::from(t.timescale)).checked_div(t.duration);
-        let (color, assumed) = color_from(entry, w, h);
+        let s0 = t.samples.first()?;
+        let first_sample = || filmcraft_media::reader::read_range(&*self.bytes.0, s0.offset, s0.size as usize);
+        let (color, assumed, _) = crate::stream_color::from_track(entry, w, h, u64::from(s0.size), first_sample).ok()?;
         Some(VideoStreamInfo {
             width: w,
             height: h,
@@ -547,6 +545,8 @@ impl Mp4Source {
             bitrate,
             hdr: None,
             color_assumed: Some(assumed),
+            dolby_vision: None,
+            dolby_vision_switches: false,
         })
     }
 

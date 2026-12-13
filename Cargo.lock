@@ -4282,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "filmcraft-insta360"
-version = "0.20.1"
+version = "0.21.1"
 dependencies = [
  "filmcraft-testkit",
 ]
