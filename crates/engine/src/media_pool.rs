@@ -262,6 +262,9 @@ pub struct MediaPool {
     proxies: RwLock<HashMap<ItemId, (String, SharedSource, String)>>,
     offline: Arc<RwLock<HashMap<ItemId, Option<OfflineStatus>>>>,
     use_proxies: AtomicBool,
+    /// Settings ▸ Media ▸ Play 360° clips from the camera's proxy: the monitors read a 360°
+    /// recording's own camera proxy ([`is_camera_360_proxy`]) even while proxies are off.
+    camera_360_proxies: AtomicBool,
     /// Per item: video frames that failed in a row in the monitors (see [`Self::monitor_source`]).
     failures: Arc<Mutex<HashMap<ItemId, u32>>>,
     /// Openers tried before the built-in ones (MP4/MOV + codecs register here).
@@ -280,6 +283,7 @@ impl Default for MediaPool {
             proxies: RwLock::new(HashMap::new()),
             offline: Arc::new(RwLock::new(HashMap::new())),
             use_proxies: AtomicBool::new(false),
+            camera_360_proxies: AtomicBool::new(true),
             failures: Arc::default(),
             openers: RwLock::new(filmcraft_codecs::openers()),
             stored: RwLock::default(),
@@ -319,6 +323,17 @@ fn proxy_in_use(m: &MediaClip, on: bool) -> Option<&str> {
         Some(MediaRef::File { path }) if on && !m.offline && !filmcraft_media::still::dng::is_camera_raw(&m.info) && !m.proxy_is_stale() => Some(path),
         _ => None,
     }
+}
+
+/// Whether `m`'s proxy is a 360° camera's own low-resolution recording that it wrote beside the
+/// original (a DJI Osmo 360 `.LRF`, an Insta360 `LRV_` file), attached on import rather than made
+/// by a proxy job: it stitches in a fraction of the original's time, so the monitors can play a
+/// 360° clip from it while export reads the original.
+fn is_camera_360_proxy(m: &MediaClip) -> bool {
+    let Some(MediaRef::File { path }) = &m.proxy else { return false };
+    let name = file_name(path);
+    filmcraft_codecs::osv::is_lrf_name(&name)
+        || filmcraft_codecs::insta360::recording_part(&name).is_some_and(|(prefix, _)| prefix.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("LRV_")))
 }
 
 /// Open the image sequence that `first` (a numbered still) starts: its frames from that number to
@@ -465,7 +480,7 @@ impl MediaPool {
         owner.hash(&mut h);
         self.generation(owner).hash(&mut h);
         self.content_hash(p, owner, m).hash(&mut h);
-        proxy_in_use(m, self.use_proxies()).hash(&mut h);
+        proxy_in_use(m, self.view_proxies(m)).hash(&mut h);
         Some(h.finish())
     }
 
@@ -707,6 +722,22 @@ impl MediaPool {
         self.use_proxies.store(on, Ordering::Relaxed);
     }
 
+    /// Whether the monitors read a 360° recording's camera proxy while proxies are off.
+    pub fn camera_360_proxies(&self) -> bool {
+        self.camera_360_proxies.load(Ordering::Relaxed)
+    }
+
+    pub fn set_camera_360_proxies(&self, on: bool) {
+        self.camera_360_proxies.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the monitors read `m`'s proxy: proxies are on, or it is the camera's own proxy of
+    /// a 360° recording and those are played from ([`Self::camera_360_proxies`]). Export never
+    /// asks ([`Self::full_res_source`]).
+    fn view_proxies(&self, m: &MediaClip) -> bool {
+        self.use_proxies() || self.camera_360_proxies() && is_camera_360_proxy(m)
+    }
+
     /// `src` (item `item`) as the monitors show it: once [`DAMAGED_AFTER`] of its video frames in a
     /// row fail to decode or read (a damaged file), its failing frames show the unreadable slate
     /// instead of nothing, until a frame decodes again (#626, follow-up to #762). Only for preview:
@@ -800,14 +831,15 @@ impl MediaPool {
 
     /// Resolve (and cache) the source for a project item, using proxies when they are enabled.
     pub fn source_for(&self, p: &Project, item: ItemId, services: &dyn Services) -> Option<SharedSource> {
-        self.resolve(p, item, services, self.use_proxies())
+        let proxies = p.resolve_media(item).is_some_and(|(_, m, _)| self.view_proxies(m));
+        self.resolve(p, item, services, proxies)
     }
 
     /// The path whose bytes supply audio for the resolved source, including proxy audio or the
     /// original audio used when a proxy has fewer streams. This is for stable resume identities.
     pub fn audio_source_path(&self, p: &Project, item: ItemId, services: &dyn Services) -> Option<String> {
         let (root, media, _) = p.resolve_media(item)?;
-        if let Some(path) = proxy_in_use(media, self.use_proxies())
+        if let Some(path) = proxy_in_use(media, self.view_proxies(media))
             && self.proxy_source(root, path, media, services).is_some()
             && let Some((_, _, audio_path)) = self.proxies.read().unwrap_or_else(PoisonError::into_inner).get(&root)
         {

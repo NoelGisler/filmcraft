@@ -975,6 +975,7 @@ impl Session {
         self.state.selection_follows_playhead = self.prefs.timeline.selection_follows_playhead;
         self.prefs.apply_hardware_decoding();
         self.media.set_use_proxies(self.prefs.media.enable_proxies);
+        self.media.set_camera_360_proxies(self.prefs.media.camera_360_proxies);
         self.shortcuts.set_dir(&cfg.data_dir);
         self.presets.set_dir(&cfg.data_dir);
         self.caption_style_presets.set_dir(&cfg.data_dir);
@@ -1075,8 +1076,9 @@ impl Session {
         if cache_changed {
             self.apply_media_cache();
         }
-        if self.media.use_proxies() != self.prefs.media.enable_proxies {
+        if self.media.use_proxies() != self.prefs.media.enable_proxies || self.media.camera_360_proxies() != self.prefs.media.camera_360_proxies {
             self.media.set_use_proxies(self.prefs.media.enable_proxies);
+            self.media.set_camera_360_proxies(self.prefs.media.camera_360_proxies);
             self.bump_view();
         }
         if let Some(w) = &self.persistence {
