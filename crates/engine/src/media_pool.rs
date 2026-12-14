@@ -1462,6 +1462,16 @@ impl MediaSource for UnsupportedAsSlate {
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
         self.inner.audio_stream(stream, start, frames, sample_rate)
     }
+    /// The inner source's attitude: the wrapper changes nothing about where the camera faced.
+    fn camera_attitude(&self, t: filmcraft_time::Tick) -> Option<[[f64; 3]; 3]> {
+        self.inner.camera_attitude(t)
+    }
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.inner.sensor_rows()
+    }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.inner.world_up()
+    }
     fn raw_info(&self) -> Option<filmcraft_media::raw::RawInfo> {
         self.inner.raw_info()
     }
@@ -1536,6 +1546,16 @@ impl MediaSource for DamagedAsSlate {
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
         self.inner.audio_stream(stream, start, frames, sample_rate)
     }
+    /// The inner source's attitude: the wrapper changes nothing about where the camera faced.
+    fn camera_attitude(&self, t: filmcraft_time::Tick) -> Option<[[f64; 3]; 3]> {
+        self.inner.camera_attitude(t)
+    }
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.inner.sensor_rows()
+    }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.inner.world_up()
+    }
 }
 
 /// A proxy standing in for its full-resolution media: reports the full-resolution info and hands
@@ -1581,6 +1601,18 @@ impl MediaSource for ProxySource {
     }
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> filmcraft_media::Result<AudioBuffer> {
         self.audio_from.as_ref().unwrap_or(&self.proxy).audio_stream(stream, start, frames, sample_rate)
+    }
+    /// The proxy's attitude: a camera's proxy carries the same gyroscope record as its recording.
+    fn camera_attitude(&self, t: filmcraft_time::Tick) -> Option<[[f64; 3]; 3]> {
+        self.proxy.camera_attitude(t)
+    }
+    /// The proxy's lenses: a camera's proxy is stitched from the same lenses (only smaller), and
+    /// a row's place in the readout does not depend on the size.
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.proxy.sensor_rows()
+    }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.proxy.world_up()
     }
 }
 

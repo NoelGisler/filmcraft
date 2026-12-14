@@ -33,7 +33,10 @@ lands at radius `θ + k1 θ² + k2 θ³ + k3 θ⁴ + k4 θ⁵`; the Kannala–Br
 only, folds back at 91° and puts the two lenses out of line), `10` `11` the image size
 the calibration is in, and in `28` the lens's orientation as a unit quaternion `x y z w`
 (the rotation from the lens frame, x right, y down, z along the axis, to the camera body).
-Other fields (device identity, recording settings, per-frame data, further lens profiles)
+Every sample after the first describes its video frame; in `3.2.9` it holds the camera body's
+attitude at that frame as a unit quaternion `x y z w` taking a fixed world frame into the body,
+from the gyroscope ([`parse_frame_attitude`]). Stabilizing a clip turns the picture back by it.
+Other fields (device identity, recording settings, the rest of the per-frame data, further lens profiles)
 are skipped and never kept.
 
 ## API

@@ -13,7 +13,7 @@
 //! live in each camera's module (`insta360`, `osv`); this module never names a camera, so
 //! another one needs only a reader that hands over its lenses.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use filmcraft_frame::{AudioBuffer, Chroma, PixelData, Region, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
@@ -55,6 +55,7 @@ pub struct DualTrackFisheye {
     level: Level,
     /// This source's seam history (the bake is shared, the history is not).
     seam: stitch::SeamState,
+    attitude: Attitude,
 }
 
 /// The turn a source bakes its stitch with so the picture stands level (`gyro::levelled` makes
@@ -135,12 +136,19 @@ impl DualTrackFisheye {
             stitch: Mutex::new(None),
             level: Level::None,
             seam: stitch::SeamState::new(),
+            attitude: Attitude::default(),
         })
     }
 
     /// The source standing its picture level by `level`.
     pub(crate) fn with_level(mut self, level: Level) -> Self {
         self.level = level;
+        self
+    }
+
+    /// The source reading the camera's attitude record with `read` when it is first asked for.
+    pub(crate) fn with_attitude(mut self, read: AttitudeReader) -> Self {
+        self.attitude.read = Some(read);
         self
     }
 
@@ -189,6 +197,18 @@ impl MediaSource for DualTrackFisheye {
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.mp4.audio_stream(stream, start, frames, sample_rate)
     }
+
+    fn camera_attitude(&self, t: Tick) -> Option<[[f64; 3]; 3]> {
+        self.attitude.at(&self.mp4, t)
+    }
+
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.lenses.as_ref().map(|l| sensor_rows(l, self.circle))
+    }
+
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.attitude.track(&self.mp4)?.up()
+    }
 }
 
 /// Which half of a [`CirclePairFisheye`] frame holds the front lens.
@@ -216,6 +236,7 @@ pub struct CirclePairFisheye {
     level: Level,
     /// This source's seam history (the bake is shared, the history is not).
     seam: stitch::SeamState,
+    attitude: Attitude,
 }
 
 impl CirclePairFisheye {
@@ -244,12 +265,28 @@ impl CirclePairFisheye {
         video.height = h;
         info.video = Some(video);
         info.container = container;
-        Ok(Self { mp4, info, lenses, circle, front, stitch: Mutex::new(None), level: Level::None, seam: stitch::SeamState::new() })
+        Ok(Self {
+            mp4,
+            info,
+            lenses,
+            circle,
+            front,
+            stitch: Mutex::new(None),
+            level: Level::None,
+            seam: stitch::SeamState::new(),
+            attitude: Attitude::default(),
+        })
     }
 
     /// The source standing its picture level by `level`.
     pub(crate) fn with_level(mut self, level: Level) -> Self {
         self.level = level;
+        self
+    }
+
+    /// The source reading the camera's attitude record with `read` when it is first asked for.
+    pub(crate) fn with_attitude(mut self, read: AttitudeReader) -> Self {
+        self.attitude.read = Some(read);
         self
     }
 }
@@ -285,6 +322,122 @@ impl MediaSource for CirclePairFisheye {
     fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
         self.mp4.audio_stream(stream, start, frames, sample_rate)
     }
+
+    fn camera_attitude(&self, t: Tick) -> Option<[[f64; 3]; 3]> {
+        self.attitude.at(&self.mp4, t)
+    }
+
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        Some(sensor_rows(&self.lenses, self.circle))
+    }
+
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.attitude.track(&self.mp4)?.up()
+    }
+}
+
+/// The two lenses as [`MediaSource::sensor_rows`] gives them: each lens's image is its square
+/// circle, `circle` pixels high, read top to bottom.
+fn sensor_rows(lenses: &[FisheyeLens; 2], circle: u32) -> filmcraft_media::SensorRows {
+    let lenses = lenses.iter().map(|l| filmcraft_media::RowLens { rotation: l.rotation, fy: l.fy, cy: l.cy, height: f64::from(circle) }).collect();
+    filmcraft_media::SensorRows { lenses }
+}
+
+/// Reads a camera's attitude record from its file: the camera-specific half of [`Attitude`].
+pub(crate) type AttitudeReader = Box<dyn Fn(&Mp4Source) -> Option<AttitudeTrack> + Send + Sync>;
+
+/// A source's attitude record, read on first use (a long recording holds one sample per frame,
+/// and most uses of the source never ask).
+#[derive(Default)]
+struct Attitude {
+    read: Option<AttitudeReader>,
+    track: OnceLock<Option<AttitudeTrack>>,
+}
+
+impl Attitude {
+    fn at(&self, mp4: &Mp4Source, t: Tick) -> Option<[[f64; 3]; 3]> {
+        self.track(mp4)?.at(t)
+    }
+
+    fn track(&self, mp4: &Mp4Source) -> Option<&AttitudeTrack> {
+        let read = self.read.as_ref()?;
+        self.track.get_or_init(|| read(mp4)).as_ref()
+    }
+}
+
+/// Where the camera faced over a recording: one rotation per sample of its gyroscope record,
+/// in media time, each taking the stitched sphere's directions into a fixed world frame (see
+/// [`MediaSource::camera_attitude`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AttitudeTrack {
+    times: Vec<Tick>,
+    rotations: Vec<[[f64; 3]; 3]>,
+    /// Which way is up in the record's world, when the camera said (its accelerometer).
+    up: Option<[f64; 3]>,
+}
+
+impl AttitudeTrack {
+    /// The record from `(time, rotation)` samples, in any order.
+    pub fn new(mut samples: Vec<(Tick, [[f64; 3]; 3])>) -> Self {
+        samples.sort_by_key(|s| s.0);
+        let (times, rotations) = samples.into_iter().unzip();
+        Self { times, rotations, up: None }
+    }
+
+    /// The record, saying which way is up in its world (a unit vector, or None).
+    pub fn with_up(mut self, up: Option<[f64; 3]>) -> Self {
+        let n = up.map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+        self.up = up.zip(n).filter(|(_, n)| n.is_finite() && *n > 1e-9).map(|(u, n)| u.map(|v| v / n));
+        self
+    }
+
+    /// Which way is up in the record's world, when the camera said.
+    pub fn up(&self) -> Option<[f64; 3]> {
+        self.up
+    }
+
+    /// Where the camera faced at media time `t`: the turn between the two samples around `t`,
+    /// taken in proportion (the camera writes one per frame, and a frame shown between them, or a
+    /// smoothing window that does not fall on them, must not snap to the nearer one). Held at
+    /// the first and last sample outside the record; None when it is empty.
+    pub fn at(&self, t: Tick) -> Option<[[f64; 3]; 3]> {
+        let i = self.times.partition_point(|&s| s <= t);
+        match (i.checked_sub(1), (i < self.times.len()).then_some(i)) {
+            (Some(a), Some(b)) => {
+                let (ra, rb) = (self.rotations.get(a)?, self.rotations.get(b)?);
+                let (ta, tb) = (*self.times.get(a)?, *self.times.get(b)?);
+                let span = (tb - ta).0;
+                let s = if span > 0 { (t - ta).0 as f64 / span as f64 } else { 0.0 };
+                Some(turn_between(ra, rb, s.clamp(0.0, 1.0)))
+            }
+            (Some(a), None) => self.rotations.get(a).copied(),
+            (None, Some(b)) => self.rotations.get(b).copied(),
+            (None, None) => None,
+        }
+    }
+}
+
+/// The rotation `s` of the way from `a` to `b` (0 is `a`, 1 is `b`) along the shortest turn.
+fn turn_between(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3], s: f64) -> [[f64; 3]; 3] {
+    // the turn from a to b in a's own frame, d = aᵀ b, as an axis and an angle
+    let d = |i: usize, j: usize| -> f64 { (0..3).map(|k| a[k][i] * b[k][j]).sum() };
+    let cos = ((d(0, 0) + d(1, 1) + d(2, 2) - 1.0) / 2.0).clamp(-1.0, 1.0);
+    let angle = cos.acos();
+    let axis = [d(2, 1) - d(1, 2), d(0, 2) - d(2, 0), d(1, 0) - d(0, 1)];
+    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    // a tiny turn is no turn (and two samples a frame apart never turn half a revolution)
+    if n <= 1e-12 || !n.is_finite() || !angle.is_finite() {
+        return if s < 0.5 { *a } else { *b };
+    }
+    let [x, y, z] = axis.map(|v| v / n);
+    let (sn, cs) = (angle * s).sin_cos();
+    let c1 = 1.0 - cs;
+    let r = [
+        [cs + x * x * c1, x * y * c1 - z * sn, x * z * c1 + y * sn],
+        [y * x * c1 + z * sn, cs + y * y * c1, y * z * c1 - x * sn],
+        [z * x * c1 - y * sn, z * y * c1 + x * sn, cs + z * z * c1],
+    ];
+    crate::stitch::mat_mul(a, &r)
 }
 
 /// Stitch two circles to equirect, baking the remap once (lazily, on the first

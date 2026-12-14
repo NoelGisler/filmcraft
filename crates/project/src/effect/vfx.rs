@@ -307,6 +307,21 @@ pub(super) fn reframes() -> Vec<EffectDef> {
             // miss the sphere clean; the view then closes into a circle of picture in a field of black.
             fs("fov", "FOV Control", 88.0, (1.0, 178.0), (1.0, 178.0), "°", 1),
             fs("distortion", "Distortion Control", 0.95, (0.0, 1.8), (0.0, 1.8), "", 2),
+            // Recordings that carry the camera's gyroscope record (Osmo 360) can be turned back
+            // against the camera's own motion. Smoothing is how many seconds of motion are
+            // averaged into the direction the view follows: short keeps deliberate turns, long
+            // calms more, and 0 holds the world still from the clip's first frame.
+            fixed(b("stabilize", "Stabilize", false)),
+            fixed(fs("stabilize_smoothing", "Stabilize Smoothing", 1.0, (0.0, 10.0), (0.0, 5.0), "s", 1)),
+            // Horizon Lock keeps the steadied view upright and follows only the camera's heading.
+            // Gyro Offset moves the motion record against the picture when the two are out of
+            // step. Rolling Shutter is the time the camera's sensors take to read a picture from
+            // the top row to the bottom one (negative: bottom to top); each row is then turned
+            // back by where the camera was when that row was read, which takes out the wobble
+            // fast shake leaves inside a frame.
+            fixed(b("stabilize_horizon", "Horizon Lock", false)),
+            fixed(fs("stabilize_offset", "Gyro Offset", 0.0, (-1000.0, 1000.0), (-100.0, 100.0), "ms", 1)),
+            fixed(fs("rolling_shutter", "Rolling Shutter", 8.0, (-100.0, 100.0), (-40.0, 40.0), "ms", 1)),
         ],
     )]
 }

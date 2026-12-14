@@ -314,6 +314,70 @@ pub trait MediaSource: Send + Sync {
     fn reel(&self) -> Option<String> {
         None
     }
+    /// Which way the camera faced when it recorded the frame at media time `t`, from its
+    /// gyroscope: the rotation (rows by columns) taking a direction in the picture's own sphere
+    /// (x right, y down, z forward, as an equirectangular frame maps longitude and latitude) to a
+    /// fixed world frame. Stabilizing a 360° picture turns it back by this. None for media that
+    /// records none (everything but the stitched 360° recordings that carry it).
+    fn camera_attitude(&self, _t: Tick) -> Option<[[f64; 3]; 3]> {
+        None
+    }
+    /// How the picture's sphere lies on the camera's sensors, for undoing the rolling shutter:
+    /// a sensor reads its rows one after another, so each row of a lens saw the world a little
+    /// later than the one above it. None for media that is not stitched from lenses it knows.
+    fn sensor_rows(&self) -> Option<SensorRows> {
+        None
+    }
+    /// Which way is up in the world frame [`Self::camera_attitude`] turns into, a unit vector,
+    /// from the camera's accelerometer. None when the media does not say.
+    fn world_up(&self) -> Option<[f64; 3]> {
+        None
+    }
+}
+
+/// The lenses a stitched 360° picture was made from, enough to tell which sensor row recorded a
+/// direction of the picture's sphere (see [`MediaSource::sensor_rows`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SensorRows {
+    pub lenses: Vec<RowLens>,
+}
+
+/// One lens of [`SensorRows`]: an equidistant fisheye (the angle from its axis lands at a radius
+/// proportional to it), which is close enough to tell a row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowLens {
+    /// Takes a direction of the picture's sphere (x right, y down, z forward) into the lens's
+    /// frame (x right, y down, z along its axis).
+    pub rotation: [[f64; 3]; 3],
+    /// Vertical focal length and principal point, in pixels of the lens's image.
+    pub fy: f64,
+    pub cy: f64,
+    /// The lens image's height in pixels: its rows are read top to bottom over the readout time.
+    pub height: f64,
+}
+
+impl SensorRows {
+    /// Where in its readout the sensor recorded direction `d` of the picture's sphere (x right,
+    /// y down, z forward): −0.5 for the first row, 0.5 for the last, from the lens that faces
+    /// it most directly. None when no lens is usable or `d` is not a direction.
+    pub fn row(&self, d: [f64; 3]) -> Option<f64> {
+        let n = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(n.is_finite() && n > 1e-12) {
+            return None;
+        }
+        let d = d.map(|v| v / n);
+        let into = |m: &[[f64; 3]; 3]| -> [f64; 3] { [0, 1, 2].map(|i| m[i][0] * d[0] + m[i][1] * d[1] + m[i][2] * d[2]) };
+        let (lens, l) = self
+            .lenses
+            .iter()
+            .filter(|l| l.height > 0.0 && l.fy.is_finite() && l.cy.is_finite())
+            .map(|lens| (lens, into(&lens.rotation)))
+            .max_by(|a, b| a.1[2].total_cmp(&b.1[2]))?;
+        let rho = (l[0] * l[0] + l[1] * l[1]).sqrt();
+        let y = if rho < 1e-12 { lens.cy } else { lens.cy + lens.fy * l[2].clamp(-1.0, 1.0).acos() * l[1] / rho };
+        let r = y / lens.height - 0.5;
+        r.is_finite().then(|| r.clamp(-0.5, 0.5))
+    }
 }
 
 /// Longest reel name kept, in characters (a damaged file can name one of any size).

@@ -91,6 +91,21 @@ pub trait FxEnv: Sync {
     fn sphere_source(&self) -> Option<&Image> {
         None
     }
+    /// Which way the camera faced for the frame the clip shows `dt` timeline seconds from now
+    /// ([`filmcraft_media::MediaSource::camera_attitude`]); None for media without a record.
+    fn camera_attitude(&self, _dt: f64) -> Option<[[f64; 3]; 3]> {
+        None
+    }
+    /// How the clip's picture lies on its camera's sensors
+    /// ([`filmcraft_media::MediaSource::sensor_rows`]); None for media without lenses it knows.
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        None
+    }
+    /// Which way is up in the world of [`FxEnv::camera_attitude`]
+    /// ([`filmcraft_media::MediaSource::world_up`]); None when the media does not say.
+    fn world_up(&self) -> Option<[f64; 3]> {
+        None
+    }
 }
 
 /// The environment of a track item being rendered by [`crate::item_layer`].
@@ -182,6 +197,16 @@ impl FxEnv for ItemEnv<'_> {
     }
     fn sphere_source(&self) -> Option<&Image> {
         self.sphere.as_ref()
+    }
+    fn camera_attitude(&self, dt: f64) -> Option<[[f64; 3]; 3]> {
+        let t = self.t + Tick::from_seconds_f64(if dt.is_finite() { dt.clamp(-3600.0, 3600.0) } else { 0.0 });
+        self.sources.source(self.item.item)?.camera_attitude(self.item.source_time_at(t))
+    }
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.sources.source(self.item.item)?.sensor_rows()
+    }
+    fn world_up(&self) -> Option<[f64; 3]> {
+        self.sources.source(self.item.item)?.world_up()
     }
     fn clip_seconds(&self) -> f64 {
         self.item.duration.seconds()

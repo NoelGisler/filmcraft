@@ -2805,3 +2805,284 @@ fn saved_camera_blur_and_edge_feather_without_the_field_keep_their_old_zero() {
         assert!(max_diff(&run(id, &fresh, &img, &cx()), &img) > 1e-3, "{id}: a new instance changes the picture");
     }
 }
+
+/// A sequence-geometry environment: the clip's layer maps to the output through a fixed scale.
+struct SeqEnv {
+    m: Affine,
+    seq: (u32, u32),
+    scale: f32,
+}
+
+impl FxEnv for SeqEnv {
+    fn frame(&self, _: f64, _: &EffectInstance) -> Option<Image> {
+        None
+    }
+    fn source_frame(&self, _: f64, _: f32) -> Option<Image> {
+        None
+    }
+    fn track(&self, _: usize) -> Option<Image> {
+        None
+    }
+    fn layer_to_output(&self) -> Affine {
+        self.m
+    }
+    fn render_scale(&self) -> f32 {
+        self.scale
+    }
+    fn clip_seconds(&self) -> f64 {
+        5.0
+    }
+    fn clip_offset(&self) -> f64 {
+        0.0
+    }
+    fn frame_rate(&self) -> f64 {
+        24.0
+    }
+    fn media_timecode(&self) -> String {
+        String::new()
+    }
+    fn file_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_size(&self) -> (u32, u32) {
+        self.seq
+    }
+    fn source_size(&self) -> (u32, u32) {
+        self.seq
+    }
+    fn clip_key(&self) -> u64 {
+        1
+    }
+}
+
+/// A clip whose camera turned: its attitude record says the camera turned `yaw` degrees about
+/// the vertical, or `pitch` degrees about the sideways axis, from the clip's start (1 s ago) to
+/// now, in the record's frame (the picture's sphere, y down).
+struct TurnedCamera {
+    base: SeqEnv,
+    yaw: f64,
+    pitch: f64,
+}
+
+impl FxEnv for TurnedCamera {
+    fn frame(&self, dt: f64, upto: &EffectInstance) -> Option<Image> {
+        self.base.frame(dt, upto)
+    }
+    fn source_frame(&self, dt: f64, scale: f32) -> Option<Image> {
+        self.base.source_frame(dt, scale)
+    }
+    fn track(&self, index: usize) -> Option<Image> {
+        self.base.track(index)
+    }
+    fn layer_to_output(&self) -> Affine {
+        self.base.layer_to_output()
+    }
+    fn clip_seconds(&self) -> f64 {
+        5.0
+    }
+    fn clip_offset(&self) -> f64 {
+        1.0
+    }
+    fn frame_rate(&self) -> f64 {
+        24.0
+    }
+    fn media_timecode(&self) -> String {
+        String::new()
+    }
+    fn file_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_size(&self) -> (u32, u32) {
+        self.base.seq
+    }
+    fn source_size(&self) -> (u32, u32) {
+        self.base.seq
+    }
+    fn clip_key(&self) -> u64 {
+        1
+    }
+    fn camera_attitude(&self, dt: f64) -> Option<[[f64; 3]; 3]> {
+        // turning steadily from the clip's start (dt = -1) to now (dt = 0)
+        let (s, c) = (self.yaw * (1.0 + dt)).to_radians().sin_cos();
+        let yaw = [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]];
+        let (s, c) = (self.pitch * (1.0 + dt)).to_radians().sin_cos();
+        let pitch = [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]];
+        let mut m = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] = (0..3).map(|k| yaw[i][k] * pitch[k][j]).sum();
+            }
+        }
+        Some(m)
+    }
+}
+
+/// Stabilize turns the view back by the camera's own turn: with the world held still (Smoothing
+/// 0) a camera that turned 90° shows what the unturned camera showed 90° round, and off it
+/// changes nothing.
+#[test]
+fn stabilize_turns_the_view_back_against_the_camera() {
+    let eq = picture(64, 36);
+    let base = || SeqEnv { m: Affine::IDENTITY, seq: (64, 36), scale: 1.0 };
+    let env = TurnedCamera { base: base(), yaw: 90.0, pitch: 0.0 };
+    let with = |e: &EffectInstance| {
+        let mut c = cx();
+        c.env = Some(&env);
+        run("vr_insta360_reframe", e, &eq, &c)
+    };
+    let plain = inst("vr_insta360_reframe");
+    let mut steady = inst("vr_insta360_reframe");
+    set(&mut steady, "stabilize", ParamValue::Bool(true));
+    setf(&mut steady, "stabilize_smoothing", 0.0);
+    let (off, on) = (with(&plain), with(&steady));
+    let alone = run("vr_insta360_reframe", &plain, &eq, &cx());
+    assert!(off.px.iter().zip(&alone.px).all(|(a, b)| (a - b).abs() < 1e-5), "off, the record changes nothing");
+    // the steadied view is the plain view turned a quarter round: pan ±90 shows it
+    let turned = |pan: f64| {
+        let mut e = inst("vr_insta360_reframe");
+        setf(&mut e, "pan", pan);
+        run("vr_insta360_reframe", &e, &eq, &cx())
+    };
+    let diff = |a: &Image, b: &Image| a.px.iter().zip(&b.px).map(|(x, y)| (x - y).abs()).sum::<f32>();
+    let best = diff(&on, &turned(90.0)).min(diff(&on, &turned(-90.0)));
+    assert!(best < diff(&on, &off) * 0.1, "a quarter turn back: {best} against {}", diff(&on, &off));
+    // A camera that tipped (the record's y points down, the effect's Tilt looks up): the record's
+    // +30° about x takes the forward ray down in the picture, so the steadied view looks 30° down.
+    let env = TurnedCamera { base: base(), yaw: 0.0, pitch: 30.0 };
+    let mut c = cx();
+    c.env = Some(&env);
+    let on = run("vr_insta360_reframe", &steady, &eq, &c);
+    let tilted = |tilt: f64| {
+        let mut e = inst("vr_insta360_reframe");
+        setf(&mut e, "tilt", tilt);
+        run("vr_insta360_reframe", &e, &eq, &cx())
+    };
+    let (down, up) = (diff(&on, &tilted(-30.0)), diff(&on, &tilted(30.0)));
+    assert!(down < up * 0.1, "the steadied view looks down, not up: {down} against {up}");
+}
+
+/// A clip whose camera faced `attitude(dt)` (the record's frame, y down) `dt` seconds from now,
+/// and whose picture lies on one front-facing sensor when `rows` says so.
+struct MovingCamera {
+    base: SeqEnv,
+    attitude: fn(f64) -> [[f64; 3]; 3],
+    rows: Option<filmcraft_media::SensorRows>,
+}
+
+impl FxEnv for MovingCamera {
+    fn frame(&self, dt: f64, upto: &EffectInstance) -> Option<Image> {
+        self.base.frame(dt, upto)
+    }
+    fn source_frame(&self, dt: f64, scale: f32) -> Option<Image> {
+        self.base.source_frame(dt, scale)
+    }
+    fn track(&self, index: usize) -> Option<Image> {
+        self.base.track(index)
+    }
+    fn layer_to_output(&self) -> Affine {
+        self.base.layer_to_output()
+    }
+    fn clip_seconds(&self) -> f64 {
+        5.0
+    }
+    fn clip_offset(&self) -> f64 {
+        1.0
+    }
+    fn frame_rate(&self) -> f64 {
+        24.0
+    }
+    fn media_timecode(&self) -> String {
+        String::new()
+    }
+    fn file_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_name(&self) -> String {
+        String::new()
+    }
+    fn sequence_size(&self) -> (u32, u32) {
+        self.base.seq
+    }
+    fn source_size(&self) -> (u32, u32) {
+        self.base.seq
+    }
+    fn clip_key(&self) -> u64 {
+        1
+    }
+    fn camera_attitude(&self, dt: f64) -> Option<[[f64; 3]; 3]> {
+        Some((self.attitude)(dt))
+    }
+    fn sensor_rows(&self) -> Option<filmcraft_media::SensorRows> {
+        self.rows.clone()
+    }
+}
+
+/// A turn of `deg` degrees about the record's x (sideways) axis.
+fn about_x(deg: f64) -> [[f64; 3]; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+}
+
+/// A turn of `deg` degrees about the record's y (vertical) axis.
+fn about_y(deg: f64) -> [[f64; 3]; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+}
+
+/// Horizon Lock stands a camera that was held tipped the whole clip upright: smoothing alone
+/// follows the tip (nothing to steady), the lock looks level.
+#[test]
+fn horizon_lock_levels_a_tipped_camera() {
+    let eq = picture(64, 36);
+    let env = MovingCamera { base: SeqEnv { m: Affine::IDENTITY, seq: (64, 36), scale: 1.0 }, attitude: |_| about_x(30.0), rows: None };
+    let mut c = cx();
+    c.env = Some(&env);
+    let mut steady = inst("vr_insta360_reframe");
+    set(&mut steady, "stabilize", ParamValue::Bool(true));
+    let follow = run("vr_insta360_reframe", &steady, &eq, &c);
+    set(&mut steady, "stabilize_horizon", ParamValue::Bool(true));
+    let level = run("vr_insta360_reframe", &steady, &eq, &c);
+    let plain = run("vr_insta360_reframe", &inst("vr_insta360_reframe"), &eq, &cx());
+    let diff = |a: &Image, b: &Image| a.px.iter().zip(&b.px).map(|(x, y)| (x - y).abs()).sum::<f32>();
+    assert!(diff(&follow, &plain) < 1e-3, "without the lock a steady camera's view is its own");
+    let tilted = |tilt: f64| {
+        let mut e = inst("vr_insta360_reframe");
+        setf(&mut e, "tilt", tilt);
+        run("vr_insta360_reframe", &e, &eq, &cx())
+    };
+    let best = diff(&level, &tilted(30.0)).min(diff(&level, &tilted(-30.0)));
+    assert!(best < diff(&level, &plain) * 0.1, "the lock turns the view by the camera's tip: {best} against {}", diff(&level, &plain));
+}
+
+/// Rolling Shutter looks each sensor row up where the turning camera faced when that row was
+/// read: the middle row is the frame's own, the rows above and below move, the further the more.
+#[test]
+fn rolling_shutter_moves_rows_by_their_read_time() {
+    let eq = picture(64, 36);
+    // one lens facing forward, its 100-pixel image read top to bottom
+    let lens = filmcraft_media::RowLens { rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], fy: 100.0, cy: 50.0, height: 100.0 };
+    // panning fast, 200°/s
+    let env = MovingCamera {
+        base: SeqEnv { m: Affine::IDENTITY, seq: (64, 36), scale: 1.0 },
+        attitude: |dt| about_y(200.0 * dt),
+        rows: Some(filmcraft_media::SensorRows { lenses: vec![lens] }),
+    };
+    let mut c = cx();
+    c.env = Some(&env);
+    let mut steady = inst("vr_insta360_reframe");
+    set(&mut steady, "stabilize", ParamValue::Bool(true));
+    setf(&mut steady, "stabilize_smoothing", 0.5);
+    setf(&mut steady, "rolling_shutter", 0.0);
+    let off = run("vr_insta360_reframe", &steady, &eq, &c);
+    setf(&mut steady, "rolling_shutter", 30.0);
+    let on = run("vr_insta360_reframe", &steady, &eq, &c);
+    let row = |y: usize| (0..64).map(|x| off.get(x, y).iter().zip(on.get(x, y)).map(|(a, b)| (a - b).abs()).sum::<f32>()).sum::<f32>();
+    let (top, middle, bottom) = (row(2), row(18), row(33));
+    assert!(top > middle * 4.0 && bottom > middle * 4.0, "the rows read early and late move, the middle one hardly: {top} {middle} {bottom}");
+}

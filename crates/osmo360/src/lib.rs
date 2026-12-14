@@ -124,6 +124,134 @@ pub fn parse_camera_meta(sample: &[u8]) -> Result<Meta, String> {
     Ok(meta)
 }
 
+/// The camera body's attitude in one per-frame `djmd` sample (field `3.2.9`): a unit
+/// quaternion `[x, y, z, w]` that takes directions in a fixed world frame into the camera body
+/// (the frame the lens orientations are given in), sampled at the frame. The camera writes one
+/// per video frame from its gyroscope, which is what stabilizing the picture needs. None when
+/// the sample carries none, or carries one that is not a rotation.
+pub fn parse_frame_attitude(sample: &[u8]) -> Option<[f64; 4]> {
+    if sample.len() > MAX_SAMPLE {
+        return None;
+    }
+    unit_quaternion(sub(sub(sub(sample, 3)?, 2)?, 9)?)
+}
+
+/// The most attitude samples read from one frame's motion record (the camera writes about one
+/// a millisecond, so 34 a frame at 29.97 fps and 1000 a frame at 1 fps).
+pub const MAX_FRAME_MOTION: usize = 4096;
+
+/// The camera's motion record for one video frame (one `djmd` sample after the first).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameMotion {
+    /// The frame's time on the camera's clock, microseconds (field `3.1.2`).
+    pub frame_us: Option<u64>,
+    /// The camera body's attitude at one moment of the frame (field `3.2.9`; see
+    /// [`parse_frame_attitude`]). It is one of [`Self::attitudes`], the one at the middle of the
+    /// frame's readout.
+    pub attitude: Option<[f64; 4]>,
+    /// The attitude stream the camera writes about once a millisecond (field `3.3.2.1`): the
+    /// time of the first of [`Self::attitudes`] on the frame's clock, microseconds, and the
+    /// attitudes after it, evenly spaced up to the first of the next frame's batch. Each is a
+    /// unit quaternion `[x, y, z, w]` taking the world into the body, like `attitude`.
+    pub batch_us: Option<u64>,
+    pub attitudes: Vec<[f64; 4]>,
+    /// The accelerometer at the frame, in g along the body's axes (the axes of
+    /// [`Self::attitude`]): at rest it is gravity, which says which way is up. The camera writes
+    /// it in field `3.2.10`, fields `2`–`4`, along axes of its own: body x is its field 4, body
+    /// y its field 3 and body z its field 2 reversed (the one turn under which gravity stays put
+    /// in the world over a handheld clip whose attitude turned 75°; the order of fields 2 and 3
+    /// is the less certain, as that clip mostly turned about the vertical).
+    pub accel: Option<[f64; 3]>,
+}
+
+/// The camera's motion record for one frame: its time, the attitude at the frame and the
+/// millisecond attitude stream (see [`FrameMotion`]). None when the sample is too large to
+/// be one; fields that are missing or are not rotations are left out.
+pub fn parse_frame_motion(sample: &[u8]) -> Option<FrameMotion> {
+    if sample.len() > MAX_SAMPLE {
+        return None;
+    }
+    let mut m = FrameMotion { attitude: parse_frame_attitude(sample), ..FrameMotion::default() };
+    let Some(frame) = sub(sample, 3) else { return Some(m) };
+    m.frame_us = sub(frame, 1).and_then(|b| varint_field(b, 2));
+    m.accel = sub(frame, 2).and_then(|b| sub(b, 10)).and_then(accel);
+    for stream in Fields::new(frame).filter_map(|f| bytes_of(&f, 3)) {
+        for imu in Fields::new(stream).filter_map(|f| bytes_of(&f, 2)) {
+            for batch in Fields::new(imu).filter_map(|f| bytes_of(&f, 1)) {
+                if m.batch_us.is_none() {
+                    m.batch_us = varint_field(batch, 1);
+                }
+                for q in Fields::new(batch).filter_map(|f| bytes_of(&f, 3)) {
+                    if m.attitudes.len() >= MAX_FRAME_MOTION {
+                        break;
+                    }
+                    if let Some(q) = unit_quaternion(q) {
+                        m.attitudes.push(q);
+                    }
+                }
+            }
+        }
+    }
+    Some(m)
+}
+
+/// Three `f32` fields `2`–`4` as an acceleration in g along the body's axes (see
+/// [`FrameMotion::accel`]); None when one is missing or it is not a
+/// plausible one (finite, under 16 g).
+fn accel(buf: &[u8]) -> Option<[f64; 3]> {
+    let mut a = [None::<f64>; 3];
+    for f in Fields::new(buf) {
+        if let (n @ 2..=4, Value::Fixed32(x)) = (f.number, f.value)
+            && let Some(slot) = a.get_mut(n as usize - 2)
+        {
+            *slot = Some(f64::from(f32::from_bits(x)));
+        }
+    }
+    let a = [a[2]?, a[1]?, -a[0]?];
+    let n = a.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (n.is_finite() && n < 16.0).then_some(a)
+}
+
+/// The bytes of field `f` when it is the length-delimited field `n`.
+fn bytes_of<'a>(f: &Field<'a>, n: u64) -> Option<&'a [u8]> {
+    match f.value {
+        Value::Bytes(b) if f.number == n => Some(b),
+        _ => None,
+    }
+}
+
+/// The first varint field `n` of the message `buf`.
+fn varint_field(buf: &[u8], n: u64) -> Option<u64> {
+    Fields::new(buf).find_map(|f| match f.value {
+        Value::Varint(v) if f.number == n => Some(v),
+        _ => None,
+    })
+}
+
+/// A message of four `f32` fields `1`–`4` read as a unit quaternion `[x, y, z, w]`, normalised;
+/// None when one is missing or they are not near unit length.
+fn unit_quaternion(buf: &[u8]) -> Option<[f64; 4]> {
+    let mut q = [None::<f64>; 4];
+    for f in Fields::new(buf) {
+        if let (n @ 1..=4, Value::Fixed32(x)) = (f.number, f.value)
+            && let Some(slot) = q.get_mut(n as usize - 1)
+        {
+            *slot = Some(f64::from(f32::from_bits(x)));
+        }
+    }
+    let q = [q[0]?, q[1]?, q[2]?, q[3]?];
+    let n = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (n.is_finite() && (n - 1.0).abs() < 0.01).then(|| q.map(|v| v / n))
+}
+
+/// The first length-delimited field `n` of the message `buf`.
+fn sub(buf: &[u8], n: u64) -> Option<&[u8]> {
+    Fields::new(buf).find_map(|f| match f.value {
+        Value::Bytes(b) if f.number == n => Some(b),
+        _ => None,
+    })
+}
+
 /// One lens message, when it holds every number a stitch needs and they are usable.
 fn lens_from(buf: &[u8]) -> Option<Lens> {
     let mut v = [None::<f64>; 12];
@@ -163,7 +291,7 @@ fn lens_from(buf: &[u8]) -> Option<Lens> {
 /// A protobuf field value (groups and 64-bit fixed values are skipped by the walk).
 #[derive(Clone, Copy)]
 enum Value<'a> {
-    Varint,
+    Varint(u64),
     Fixed32(u32),
     Fixed64,
     Bytes(&'a [u8]),
@@ -197,7 +325,10 @@ impl<'a> Iterator for Fields<'a> {
             return None;
         }
         let (value, end) = match key & 7 {
-            0 => (Value::Varint, varint(self.buf, at)?.1),
+            0 => {
+                let (v, end) = varint(self.buf, at)?;
+                (Value::Varint(v), end)
+            }
             1 => (Value::Fixed64, at.checked_add(8).filter(|&e| e <= self.buf.len())?),
             2 => {
                 let (n, start) = varint(self.buf, at)?;
@@ -363,18 +494,84 @@ mod tests {
     }
 
     /// Every single-byte change and every truncation of a good sample parses without a panic.
+    fn frame_sample(quat: [f32; 4]) -> Vec<u8> {
+        let q: Vec<u8> = quat.iter().enumerate().flat_map(|(i, v)| f32_field(i as u32 + 1, *v)).collect();
+        // the frame's other fields come first, as the camera writes them
+        let mut stream = f32_field(5, 1.0);
+        stream.extend(bytes(9, &q));
+        bytes(3, &bytes(2, &stream))
+    }
+
+    #[test]
+    fn reads_the_attitude_of_a_frame() {
+        let q = parse_frame_attitude(&frame_sample([0.28, 0.05, -0.02, 0.958])).expect("attitude");
+        assert!((q.iter().map(|v| v * v).sum::<f64>() - 1.0).abs() < 1e-9, "normalised: {q:?}");
+        assert!(q[0] > 0.2 && q[3] > 0.9, "{q:?}");
+        // not a rotation, or not there at all
+        assert_eq!(parse_frame_attitude(&frame_sample([2.0, 0.0, 0.0, 0.0])), None);
+        assert_eq!(parse_frame_attitude(&sample()), None);
+        assert_eq!(parse_frame_attitude(&[]), None);
+    }
+
+    /// A frame's sample with its clock time, its attitude and a batch of the millisecond stream.
+    fn motion_sample(frame_us: u64, batch_us: u64, quats: &[[f32; 4]]) -> Vec<u8> {
+        let quat = |q: &[f32; 4]| -> Vec<u8> { q.iter().enumerate().flat_map(|(i, v)| f32_field(i as u32 + 1, *v)).collect() };
+        let mut header = key(1, 0);
+        header.extend(varint_bytes(7));
+        header.extend(key(2, 0));
+        header.extend(varint_bytes(frame_us));
+        let mut batch = key(1, 0);
+        batch.extend(varint_bytes(batch_us));
+        batch.extend(key(2, 0));
+        batch.extend(varint_bytes(3));
+        for q in quats {
+            batch.extend(bytes(3, &quat(q)));
+        }
+        batch.extend(f32_field(4, 4.875));
+        let mut stream = f32_field(5, 1.0);
+        stream.extend(bytes(9, &quat(&quats[quats.len() / 2])));
+        let mut acc = f32_field(1, 0.5);
+        for (i, v) in [-0.09f32, -0.01, -0.98].into_iter().enumerate() {
+            acc.extend(f32_field(i as u32 + 2, v));
+        }
+        stream.extend(bytes(10, &acc));
+        let mut frame = bytes(1, &header);
+        frame.extend(bytes(2, &stream));
+        frame.extend(bytes(3, &bytes(2, &bytes(1, &batch))));
+        bytes(3, &frame)
+    }
+
+    #[test]
+    fn reads_the_motion_stream_of_a_frame() {
+        let quats = [[0.0, 0.0, 0.0, 1.0], [0.01, 0.0, 0.0, 0.99995], [0.02, 0.0, 0.0, 0.9998], [2.0, 0.0, 0.0, 0.0]];
+        let m = parse_frame_motion(&motion_sample(1_000_000, 999_500, &quats)).expect("motion");
+        assert_eq!(m.frame_us, Some(1_000_000));
+        assert_eq!(m.batch_us, Some(999_500));
+        // gravity, mostly along the camera's field 4, which is the body's x
+        assert!(m.accel.is_some_and(|a| a[0] < -0.9 && a[2].abs() < 0.2), "{:?}", m.accel);
+        // the stream in its order, the one that is not a rotation left out
+        assert_eq!(m.attitudes.len(), 3);
+        assert!(m.attitudes[0][0] < m.attitudes[1][0] && m.attitudes[1][0] < m.attitudes[2][0], "{:?}", m.attitudes);
+        // the frame's own attitude is one of the stream's
+        assert!(m.attitude.is_some_and(|q| m.attitudes.contains(&q)));
+        // a sample without the stream has none
+        assert!(parse_frame_motion(&frame_sample([0.28, 0.05, -0.02, 0.958])).is_some_and(|m| m.attitudes.is_empty() && m.batch_us.is_none()));
+    }
+
     #[test]
     fn hostile_mutations_never_panic() {
-        let good = sample();
-        for i in 0..good.len() {
-            for v in [0x00u8, 0x7f, 0x80, 0xff, good[i] ^ 0x08] {
-                let mut b = good.clone();
-                b[i] = v;
-                let r = std::panic::catch_unwind(|| parse_camera_meta(&b));
-                assert!(r.is_ok(), "panic with byte {i} = {v:#x}");
+        for good in [sample(), frame_sample([0.28, 0.05, -0.02, 0.958]), motion_sample(1_000_000, 999_500, &[[0.0, 0.0, 0.0, 1.0], [0.01, 0.0, 0.0, 0.99995]])]
+        {
+            for i in 0..good.len() {
+                for v in [0x00u8, 0x7f, 0x80, 0xff, good[i] ^ 0x08] {
+                    let mut b = good.clone();
+                    b[i] = v;
+                    let r = std::panic::catch_unwind(|| (parse_camera_meta(&b), parse_frame_attitude(&b), parse_frame_motion(&b)));
+                    assert!(r.is_ok(), "panic with byte {i} = {v:#x}");
+                }
+                let r = std::panic::catch_unwind(|| (parse_camera_meta(&good[..i]), parse_frame_attitude(&good[..i]), parse_frame_motion(&good[..i])));
+                assert!(r.is_ok(), "panic truncated at {i}");
             }
-            let r = std::panic::catch_unwind(|| parse_camera_meta(&good[..i]));
-            assert!(r.is_ok(), "panic truncated at {i}");
         }
     }
 }
