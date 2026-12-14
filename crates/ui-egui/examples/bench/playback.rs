@@ -949,6 +949,7 @@ pub fn cli_main() {
                 let path = if display.gpu.is_some() { "gpu" } else { "cpu" };
                 let tag = |l: &str| if args.repeat > 1 { format!("{name} {res_name} {l} #{}", rep_i + 1) } else { format!("{name} {res_name} {l}") };
                 let mut reports = Vec::new();
+                let hw0 = filmcraft_codecs::hw::hw_stats();
                 match name.as_str() {
                     "seek-storm" => {
                         let mut r = bench.seek_storm(&s, seq, &mut display, *scale, 40, Duration::from_millis(150));
@@ -976,6 +977,15 @@ pub fn cli_main() {
                     print_row(r, fps);
                     out.push(to_json(r, name, res_name, path));
                 }
+                // whether the OS hardware decoders took the streams (all zero when none is registered)
+                let hw = filmcraft_codecs::hw::hw_stats();
+                println!(
+                    "  hardware decode: {} pictures, {} sessions, {} streams declined, {} fallbacks",
+                    hw.frames - hw0.frames,
+                    hw.sessions - hw0.sessions,
+                    hw.declined - hw0.declined,
+                    hw.fallbacks - hw0.fallbacks
+                );
             }
         }
     }
