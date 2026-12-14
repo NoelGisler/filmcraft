@@ -109,8 +109,9 @@ pub fn open_spanned(path: &str, services: &dyn Services, open: impl Fn(&str) -> 
     }
 }
 
-/// The camera's own low-resolution proxy for `path` (an Insta360 main file, one part of
-/// a spanned recording or a standalone one): the `LRV_…_.lrv` twin of the same segment
+/// The camera's own low-resolution proxy for `path`. For a DJI Osmo 360 recording
+/// (`.OSV`) it is the `.LRF` of the same name beside it. For an Insta360 main file (one
+/// part of a spanned recording or a standalone one) it is the `LRV_…_.lrv` twin of the same segment
 /// beside it, written by the camera with the same trailer. Opening the twin joins its
 /// own chain through the same spanned machinery, so one path stands in for the whole
 /// recording. None when the camera wrote no proxy, `path` is not a main file, or the
@@ -118,6 +119,11 @@ pub fn open_spanned(path: &str, services: &dyn Services, open: impl Fn(&str) -> 
 /// parts mean its duration could not match).
 pub fn camera_proxy(path: &str, services: &dyn Services) -> Option<String> {
     let (dir, name) = split_path(path)?;
+    // a DJI Osmo 360 recording's proxy is the `.LRF` of the same name beside it
+    if filmcraft_codecs::osv::is_osv_name(name) {
+        let names = services.list_dir(dir)?.ok()?;
+        return filmcraft_codecs::osv::lrf_candidates(name).into_iter().find(|c| names.iter().any(|n| n == c)).map(|c| join_path(dir, &c));
+    }
     let (prefix, seg) = filmcraft_codecs::insta360::recording_part(name)?;
     // only main files have a proxy; the LRV chain is the proxy itself. The
     // recording's own extension is not restricted to .insv: renamed or
@@ -271,6 +277,19 @@ mod tests {
             c.add(&part_path(*seg), bytes);
         }
         c
+    }
+
+    /// An Osmo 360 recording's proxy is the LRF of the same name beside it, in whichever
+    /// letter case the card holds; an LRF is not a recording with a proxy of its own.
+    #[test]
+    fn an_osv_finds_the_lrf_beside_it() {
+        let c = Card::new();
+        c.add("/DCIM/DJI_001/CAM_20261213155429_0035_D_001.OSV", vec![0; 8]);
+        c.add("/DCIM/DJI_001/CAM_20261213155429_0035_D_001.LRF", vec![0; 8]);
+        c.add("/DCIM/DJI_001/CAM_20261213160000_0036_D_001.OSV", vec![0; 8]);
+        assert_eq!(camera_proxy("/DCIM/DJI_001/CAM_20261213155429_0035_D_001.OSV", &c).as_deref(), Some("/DCIM/DJI_001/CAM_20261213155429_0035_D_001.LRF"));
+        assert_eq!(camera_proxy("/DCIM/DJI_001/CAM_20261213160000_0036_D_001.OSV", &c), None, "no LRF beside it");
+        assert_eq!(camera_proxy("/DCIM/DJI_001/CAM_20261213155429_0035_D_001.LRF", &c), None, "the LRF is the proxy");
     }
 
     /// An LRV chain with as many parts as the main one, but not the same

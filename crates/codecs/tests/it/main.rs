@@ -17,5 +17,6 @@ mod mp4_rtmd;
 mod mpeg_oracle;
 mod mxf_oracle;
 mod ogg_oracle;
+mod osmo360_osv;
 mod rf64_metadata;
 mod y4m_file;

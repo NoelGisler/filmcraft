@@ -22,6 +22,12 @@
 //!   INSV recording — one track with the two lens circles side by side (in the reverse
 //!   of the INSV's track order), stitched to equirectangular with the same trailer
 //!   calibration and attached as the main clip's proxy on import.
+//! - [`OsvSource`]: DJI Osmo 360 OSV (`.OSV`): an MP4 with two fisheye tracks and the
+//!   camera's metadata track; stitched to equirectangular with the factory calibration it
+//!   carries ([`osv`], [`stitch`]).
+//! - [`LrfSource`]: DJI Osmo 360 LRF (`.LRF`): the low-resolution proxy beside an OSV, both
+//!   circles side by side in one track, stitched the same way and attached as the
+//!   recording's proxy on import.
 //! - [`AudioFileSource`]: standalone compressed audio files (MP3, FLAC, AIFF, …).
 //! - [`Y4mSource`]: uncompressed YUV4MPEG2 (`.y4m`) video, frames read on demand.
 //! - [`openers`]: the openers to register with the engine's media pool.
@@ -41,6 +47,7 @@ pub mod mp4;
 pub mod mpeg;
 pub mod mxf;
 pub mod ogg;
+pub mod osv;
 pub mod spanned;
 pub mod stitch;
 mod stream_color;
@@ -62,6 +69,7 @@ pub use mp4::Mp4Source;
 pub use mpeg::MpegSource;
 pub use mxf::MxfSource;
 pub use ogg::OggSource;
+pub use osv::{LrfSource, OsvSource};
 pub use spanned::SpannedSource;
 pub use stream_color::{ColorCodes, MAX_SAMPLE_BYTES, base_layer_color};
 pub use video::{DecodedFrame, VideoDecoder, VideoDecoderFactory};
@@ -163,6 +171,8 @@ pub fn openers() -> Vec<filmcraft_media::Opener> {
     vec![
         insta360::opener,
         insta360::lrv_opener,
+        osv::opener,
+        osv::lrf_opener,
         mp4::opener,
         mkv::opener,
         mxf::opener,
@@ -181,6 +191,8 @@ fn reader_registry() -> &'static RwLock<Vec<filmcraft_media::ReaderOpener>> {
         RwLock::new(vec![
             insta360::reader_opener,
             insta360::lrv_reader_opener,
+            osv::reader_opener,
+            osv::lrf_reader_opener,
             mp4::reader_opener,
             mkv::reader_opener,
             mxf::reader_opener,
