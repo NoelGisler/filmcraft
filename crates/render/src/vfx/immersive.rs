@@ -531,7 +531,15 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             // With a grown canvas the working image covers the whole output rectangle, but the
             // sphere to sample lon/lat from is the clip's own pre-growth picture; without one the
             // working image *is* the sphere (isolated tests, adjustment layers).
-            let src: Image = cx.env.and_then(|env| env.sphere_source()).cloned().unwrap_or_else(|| img.clone());
+            // Borrowed, not copied: at full size the sphere is a few hundred megabytes of floats.
+            let own;
+            let src: &Image = match cx.env.and_then(|env| env.sphere_source()) {
+                Some(sphere) => sphere,
+                None => {
+                    own = img.clone();
+                    &own
+                }
+            };
             per_view_at(img, layout, |v, vx, vy| {
                 let w = v.w.max(1);
                 v.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
@@ -610,7 +618,7 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
                                     Some([lon.sin() * ccl, lat.sin(), lon.cos() * ccl])
                                 }
                             };
-                            dir.map_or([0.0, 0.0, 0.0, 1.0], |dir| sample_dir(&src, mvec(&r, dir)))
+                            dir.map_or([0.0, 0.0, 0.0, 1.0], |dir| sample_dir(src, mvec(&r, dir)))
                         };
                         row[x * 4..x * 4 + 4].copy_from_slice(&o);
                     }
