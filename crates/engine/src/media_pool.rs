@@ -734,6 +734,14 @@ impl MediaPool {
     /// Read and open a file through `services` (through its random-access reader when the host
     /// has one: containers then read only their index now and samples on demand).
     pub fn open_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
+        // one part of a camera's spanned recording opens as the whole recording
+        if let Some(s) = crate::spanned::open_spanned(path, services, |p| self.open_single_file(p, services)) {
+            return Ok(s);
+        }
+        self.open_single_file(path, services)
+    }
+
+    fn open_single_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
         self.open_input(path, Input::open(path, services)?)
     }
 
@@ -743,7 +751,12 @@ impl MediaPool {
     /// that opens is never refused for its identity alone where `identify` lets it be unknown.
     pub(crate) fn open_file_recorded(&self, path: &str, services: &dyn Services, identify: Identify) -> Result<(SharedSource, FileRecord), MediaError> {
         let input = Input::open(path, services)?;
-        let src = self.open_input(path, input.clone())?;
+        // one part of a camera's spanned recording opens as the whole recording; the record
+        // stays the named part's, the file the item names
+        let src = match crate::spanned::open_spanned(path, services, |p| self.open_single_file(p, services)) {
+            Some(s) => s,
+            None => self.open_input(path, input.clone())?,
+        };
         Ok((src, input.record(identify)?))
     }
 
@@ -762,7 +775,14 @@ impl MediaPool {
     /// format without a streaming reader is read whole only up to [`PROBE_WHOLE_FILE_MAX`] bytes
     /// (#157). Hosts without random-access readers open the file as [`Self::open_file`] does.
     pub fn probe_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
-        let Some(r) = services.reader(path) else { return self.open_file(path, services) };
+        if let Some(s) = crate::spanned::open_spanned(path, services, |p| self.probe_single_file(p, services)) {
+            return Ok(s);
+        }
+        self.probe_single_file(path, services)
+    }
+
+    fn probe_single_file(&self, path: &str, services: &dyn Services) -> Result<SharedSource, MediaError> {
+        let Some(r) = services.reader(path) else { return self.open_single_file(path, services) };
         let r = r.map_err(io_error)?;
         let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
         filmcraft_media::reader::open_reader_within(&file_name(path), r, &filmcraft_codecs::reader_openers(), &openers, PROBE_WHOLE_FILE_MAX)
@@ -912,9 +932,18 @@ impl MediaPool {
                 {
                     (developed, OfflineChange::Clear)
                 }
-                MediaRef::File { path } => match self.follow_media(path).and_then(|file| self.open_media_file(m, &file, &it.name, services)) {
-                    Ok(s) => {
+                MediaRef::File { path } => match self.follow_media(path).and_then(|file| self.open_media_file(m, &file, &it.name, services).map(|s| (file, s)))
+                {
+                    Ok((file, s)) => {
                         let (source, state, offline) = self.unsupported_as_slate(item, path, with_item_raw_settings(s, m, path));
+                        // A part of a spanned recording whose join this pass declined while
+                        // another part's bytes were still on their way plays alone for now, but
+                        // caching the shortened part would strand it: no later resolve would open
+                        // the whole recording once the parts arrive. Parts that fail for good
+                        // never set the flag, so a half-restored card caches normally.
+                        if crate::spanned::has_part_name(&file) && filmcraft_media::pending::is_set() {
+                            return Some(source);
+                        }
                         // The open binds to the generation it read: `commit` below caches its source
                         // only while that generation holds, so while the pool keeps the source, its
                         // frames may write the item's record.
@@ -1020,7 +1049,7 @@ impl MediaPool {
     /// or a file that does not open or that the pool last saw offline (the pool's source renders
     /// the slate and says why, so the job shows what the monitors show). `as_of` is the
     /// [`Self::last_change`] that the job took with `p`.
-    fn own_source(&self, p: &Project, item: ItemId, services: &dyn Services, as_of: u64) -> Option<OwnCopy> {
+    pub(crate) fn own_source(&self, p: &Project, item: ItemId, services: &dyn Services, as_of: u64) -> Option<OwnCopy> {
         let (item, m, _) = p.resolve_media(item)?;
         let MediaRef::File { path } = &m.media else { return None };
         if m.offline || m.info.kind == filmcraft_media::MediaKind::ImageSequence || self.offline_status(item).is_some() {
@@ -1029,9 +1058,21 @@ impl MediaPool {
         // read before the file opens, as [`Self::open_copy`] does
         let seen = self.generation_as_of(item, as_of);
         let file = self.follow_media(path).ok()?;
-        let reader = services.reader(&file)?.ok()?;
         let openers = self.openers.read().unwrap_or_else(PoisonError::into_inner).clone();
-        let src = filmcraft_media::reader::open_reader_within(&file_name(&file), reader, &filmcraft_codecs::reader_openers(), &openers, 0).ok()?;
+        let own_one = |p: &str| -> Result<SharedSource, MediaError> {
+            let r = services.reader(p).ok_or_else(|| MediaError::Offline(format!("{p}: the host has no reader")))?.map_err(io_error)?;
+            filmcraft_media::reader::open_reader_within(&file_name(p), r, &filmcraft_codecs::reader_openers(), &openers, 0)
+        };
+        // a part of a spanned recording: the job reads the whole recording, as the monitors do
+        let src = match crate::spanned::open_spanned(&file, services, own_one) {
+            Some(s) => s,
+            None => own_one(&file).ok()?,
+        };
+        // the same rule as in resolve: a part opened alone because its siblings were still
+        // fetching is provisional, so the job shares the pool's source and retries
+        if filmcraft_media::pending::is_set() && crate::spanned::has_part_name(&file) {
+            return None;
+        }
         let (source, state, _) = self.unsupported_as_slate(item, path, with_item_raw_settings(src, m, path));
         state.bound.store(seen, Ordering::Relaxed);
         Some(OwnCopy { source, state })
@@ -1044,8 +1085,8 @@ impl MediaPool {
         {
             return Some(s.clone());
         }
-        match self.follow_media(path).and_then(|file| self.open_file(&file, services)).and_then(crate::dolby_vision::showable) {
-            Ok(s) => {
+        match self.follow_media(path).and_then(|file| self.open_file(&file, services).and_then(crate::dolby_vision::showable).map(|s| (file, s))) {
+            Ok((file, s)) => {
                 // a proxy with fewer audio streams than the original (say one track of an OBS
                 // recording's seven) still stands in for the picture; the audio comes from the
                 // original, so every clip keeps the stream it plays
@@ -1067,7 +1108,11 @@ impl MediaPool {
                     path.to_string()
                 };
                 let src: SharedSource = Arc::new(ProxySource { proxy: s, info: m.info.clone(), audio_from });
-                self.proxies.write().unwrap_or_else(PoisonError::into_inner).insert(item, (key, src.clone(), audio_path));
+                // the same rule as in resolve: one proxy part opened because its siblings'
+                // bytes were still on their way must not sit in the cache after they arrive
+                if !(crate::spanned::has_part_name(&file) && filmcraft_media::pending::is_set()) {
+                    self.proxies.write().unwrap_or_else(PoisonError::into_inner).insert(item, (key, src.clone(), audio_path));
+                }
                 Some(src)
             }
             Err(e) => {
@@ -1305,8 +1350,8 @@ impl Default for SourceState {
 
 /// A file opened for one background job ([`MediaPool::own_source`]).
 #[derive(Clone)]
-struct OwnCopy {
-    source: SharedSource,
+pub(crate) struct OwnCopy {
+    pub(crate) source: SharedSource,
     state: Arc<SourceState>,
 }
 

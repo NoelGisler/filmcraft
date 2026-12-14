@@ -68,6 +68,7 @@ pub mod shortcut_presets;
 pub mod shortcuts;
 pub mod slip;
 pub mod source_monitor;
+pub mod spanned;
 pub mod speech_models;
 pub mod stabilizer;
 pub mod still_migration;
