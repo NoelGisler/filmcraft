@@ -1,5 +1,5 @@
 //! Measure the INSV stitch's throughput: `cargo run --release -p filmcraft-codecs
-//! --example stitch_bench -- in.insv [frames] [threads]`.
+//! --example stitch_bench -- in.insv [frames] [threads] [scale]`.
 //!
 //! Opens the file (joining a spanned recording's parts, like `insv_stitch`), warms
 //! the bake with one frame, then decodes + stitches `frames` consecutive frames
@@ -7,6 +7,7 @@
 //! (default 1), as playback's frame workers do, and prints ms/frame, per-request
 //! latency percentiles and the GOP-cache counters for the run. The seam alignment
 //! must keep the result at or above the source's frame rate for real-time playback.
+//! `scale` (default 1) asks for a reduced picture as a monitor does (0.5 at half resolution).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,11 +19,12 @@ use filmcraft_media::{FrameRequest, MediaError, SharedSource};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: stitch_bench in.insv [frames] [threads]");
+        eprintln!("usage: stitch_bench in.insv [frames] [threads] [scale]");
         std::process::exit(2);
     }
     let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(24).clamp(1, 1000);
     let threads: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1).clamp(1, 64);
+    let scale: f32 = args.get(4).and_then(|s| s.parse().ok()).filter(|s: &f32| s.is_finite()).unwrap_or(1.0).clamp(1.0 / 64.0, 1.0);
     let src = match open(Path::new(&args[1])) {
         Ok(s) => s,
         Err(e) => {
@@ -36,10 +38,17 @@ fn main() {
         std::process::exit(1);
     };
     let t0 = filmcraft_time::Tick(info.duration.0 * 3 / 10);
-    if src.video_frame(FrameRequest::full(t0)).is_err() {
-        eprintln!("warm frame failed");
-        std::process::exit(1);
-    }
+    let req = |time| FrameRequest { time, scale };
+    let opened = Instant::now();
+    let warm = match src.video_frame(req(t0)) {
+        Ok(f) => f,
+        Err(_) => {
+            eprintln!("warm frame failed");
+            std::process::exit(1);
+        }
+    };
+    // the first frame: the seek's whole group of pictures in both tracks, and the bake
+    let first_ms = opened.elapsed().as_secs_f64() * 1e3;
     let dt = filmcraft_time::FrameRate { num: v.frame_rate.num.max(1), den: v.frame_rate.den.max(1) }.frame_duration();
     let g0 = filmcraft_codecs::gop_stats();
     let start = Instant::now();
@@ -57,7 +66,7 @@ fn main() {
                     }
                     let t = filmcraft_time::Tick(t0.0.saturating_add((i as i64 + 1).saturating_mul(dt.0)));
                     let w = Instant::now();
-                    if src.video_frame(FrameRequest::full(t)).is_err() {
+                    if src.video_frame(req(t)).is_err() {
                         eprintln!("frame {i} failed");
                         std::process::exit(1);
                     }
@@ -74,11 +83,11 @@ fn main() {
     // exited the process.
     let pct = |q: usize| ms[((ms.len() - 1) * q) / 100];
     println!(
-        "{:.1} ms/frame wall ({n} frames, {threads} threads, {:.1} fps) at {}x{} | lat p50 {:.1} p95 {:.1} ms | gop req {} seek {} samples {} dec {:.0} ms hit {:.2}",
+        "first frame {first_ms:.0} ms | {:.1} ms/frame wall ({n} frames, {threads} threads, {:.1} fps) at {}x{} | lat p50 {:.1} p95 {:.1} ms | gop req {} seek {} samples {} dec {:.0} ms hit {:.2}",
         el / n as f64 * 1000.0,
         n as f64 / el,
-        v.width,
-        v.height,
+        warm.width,
+        warm.height,
         pct(50),
         pct(95),
         g.hits + g.misses,

@@ -125,6 +125,9 @@ pub struct Stitch {
     /// The band this remap divides the seam with, so a frame cannot be blended by a different law
     /// than the one its maps were baked under (`Belt::measured` says where that comes from).
     belt: Belt,
+    /// Whether the seam is decided on the reference lattice with the exact interval dual (the
+    /// default), or on a coarser one with the linear chain dual ([`Stitch::for_preview`]).
+    exact_seam: bool,
 }
 
 /// One overlap band's geometry (luma columns).
@@ -340,7 +343,19 @@ impl Stitch {
         let belt = Belt::measured();
         let half = belt.half_columns(w);
         let bands = [Band { x0: w / 4 - half, x1: w / 4 + half, front_rises: true }, Band { x0: 3 * w / 4 - half, x1: 3 * w / 4 + half, front_rises: false }];
-        Some(Self { w, h, maps, inv, overlap, chroma, bands, belt })
+        Some(Self { w, h, maps, inv, overlap, chroma, bands, belt, exact_seam: true })
+    }
+
+    /// The stitch as a monitor's picture wants it, where a frame must be ready in a frame's
+    /// time: a small band's seam is decided on half the reference lattice ([`preview_scale`])
+    /// instead of all of it, and the cut takes the linear chain dual (one boundary cell per
+    /// lattice row) instead of the exact interval dual. On a reduced or proxy band those two are
+    /// nearly all of a frame's alignment time. The flow, gains and blend work the same way; the
+    /// seam may sit a few pixels from where the full-size stitch an export renders puts it, as
+    /// the alignment sees coarser detail.
+    pub fn for_preview(mut self) -> Self {
+        self.exact_seam = false;
+        self
     }
 
     /// The equirect from two decoded circles (lens 0 = left, lens 1 = right).
@@ -498,7 +513,7 @@ impl Stitch {
         if bw < 8 {
             return None;
         }
-        let sc = decision_scale(bw);
+        let sc = if self.exact_seam { decision_scale(bw) } else { preview_scale(bw) };
         let (dw, dh) = (bw * sc, h * sc);
         let margin = FLOW_MAX_PX as usize + 2;
         let (rx0, rx1) = (b.x0.saturating_sub(margin), (b.x1 + margin).min(w));
@@ -551,7 +566,7 @@ impl Stitch {
         let mdec = band_coverage_maps(&self.maps[0], b, dw, dh, sc);
         let bdec = Band { x0: 0, x1: dw, front_rises: b.front_rises };
         let grid = seam_grid_with_floor(&fg, &rg, &mdec, &bdec, dw, dh, sc > 1);
-        let (mut path, labels) = match seam_cut(&grid, &bdec, dw, dh, sc == 1) {
+        let (mut path, labels) = match seam_cut(&grid, &bdec, dw, dh, sc == 1 && self.exact_seam) {
             Some((labels, path)) => (path, labels),
             None => (seam_path(&grid, dw, dh), Vec::new()),
         };
@@ -827,7 +842,16 @@ impl<'a> Planes<'a> {
             PixelData::Yuv8 { planes, .. } => Some(Self { p: [Cow::Borrowed(&planes[0][..]), Cow::Borrowed(&planes[1][..]), Cow::Borrowed(&planes[2][..])] }),
             PixelData::Yuv16 { planes, bits, .. } => {
                 let s = bits.saturating_sub(8).clamp(0, 8);
-                let c = |p: &[u16]| Cow::Owned(p.iter().map(|&v| (v >> s) as u8).collect::<Vec<u8>>());
+                // two 10-bit 4K circles a frame: split across the threads
+                let c = |p: &[u16]| {
+                    let mut o = vec![0u8; p.len()];
+                    o.par_chunks_mut(1 << 16).zip(p.par_chunks(1 << 16)).for_each(|(o, p)| {
+                        for (o, &v) in o.iter_mut().zip(p) {
+                            *o = (v >> s) as u8;
+                        }
+                    });
+                    Cow::Owned(o)
+                };
                 Some(Self { p: [c(&planes[0]), c(&planes[1]), c(&planes[2])] })
             }
             _ => {
@@ -1003,6 +1027,17 @@ fn decision_scale(bw: usize) -> usize {
         return 1;
     }
     DECISION_BAND.div_ceil(bw.max(1)).min(32)
+}
+/// The seam-decision upscale of a preview stitch ([`Stitch::for_preview`]): like
+/// [`decision_scale`], but only up to half the reference band, so a proxy's or a reduced
+/// monitor picture's band decides on a quarter of the reference lattice's cells. Deciding on
+/// the band's own pixels instead (a 113-px proxy band) put kinks in lines crossing the seam.
+fn preview_scale(bw: usize) -> usize {
+    let target = DECISION_BAND / 2;
+    if bw >= target {
+        return 1;
+    }
+    target.div_ceil(bw.max(1)).min(32)
 }
 /// How much of the previous frame's seam / shift carries over: without this a
 /// flickering light inside the band drags the seam back and forth (a crawling
