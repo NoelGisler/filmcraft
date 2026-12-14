@@ -306,6 +306,10 @@ pub struct MediaPrefs {
     /// "Enable proxies": playback and monitors read attached proxies (the monitors' Toggle
     /// Proxies button). Export always uses full-resolution media.
     pub enable_proxies: bool,
+    /// "Play 360° clips from the camera's proxy": while proxies are off, the monitors still read a
+    /// 360° recording's own camera proxy (Osmo 360 LRF, Insta360 LRV). Export always uses the
+    /// original.
+    pub camera_360_proxies: bool,
     pub allow_duplicate_media: bool,
     pub create_folder_for_imported_projects: bool,
     pub auto_hide_dependent_clips: bool,
@@ -333,6 +337,7 @@ impl Default for MediaPrefs {
             enable_xmp_linking: false,
             include_captions_on_import: true,
             enable_proxies: false,
+            camera_360_proxies: true,
             allow_duplicate_media: false,
             create_folder_for_imported_projects: false,
             auto_hide_dependent_clips: false,

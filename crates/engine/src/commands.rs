@@ -5870,9 +5870,10 @@ pub(crate) fn install_project(s: &mut Session, mut proj: filmcraft_project::Proj
     // Stored paths become the files they name at load; what cannot be followed keeps its stored
     // path and the pool refuses it (#3067).
     crate::doc_path::absolutize(&mut proj, path.as_deref(), crate::doc_path::FindMedia::of(s));
-    let proxies = s.media.use_proxies();
+    let (proxies, camera_360) = (s.media.use_proxies(), s.media.camera_360_proxies());
     s.media = std::sync::Arc::new(crate::MediaPool::default());
     s.media.set_use_proxies(proxies);
+    s.media.set_camera_360_proxies(camera_360);
     s.offline = Default::default();
     let first = proj.sequences().next().map(|i| i.id);
     s.media.add_stored(&proj, path.as_deref());

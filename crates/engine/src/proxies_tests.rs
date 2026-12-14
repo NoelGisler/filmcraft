@@ -3195,3 +3195,38 @@ fn importing_a_recording_with_lrvs_attaches_them_as_the_proxy() {
     assert_eq!(s.project.item(item).unwrap().as_media().unwrap().proxy, m.proxy, "the same proxy as on import");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// With proxies off, the monitors still play a 360° recording from the camera's own proxy (it
+/// stitches in a fraction of the time), export reads the recording, and the setting turns it off.
+#[test]
+fn monitors_play_a_360_recording_from_its_camera_proxy_while_proxies_are_off() {
+    use filmcraft_media::FrameRequest;
+    use filmcraft_time::FrameRate;
+
+    let root = tmp_dir("proxy-lrv-auto");
+    let first = "/DCIM/Camera01/VID_20261010_205908_00_054.insv";
+    let insv = filmcraft_codecs::insta360::synthetic_insv_circles(Some(first), 2, false, 64, 64).expect("build insv");
+    let lrv = filmcraft_codecs::insta360::synthetic_lrv(Some(first), 2, false).expect("build lrv");
+    std::fs::write(root.join("VID_20261010_205908_00_054.insv"), insv).unwrap();
+    std::fs::write(root.join("LRV_20261010_205908_01_054.lrv"), lrv).unwrap();
+    let mut s = Session::default();
+    let r = s.execute("file.import", json!({"paths": [root.join("VID_20261010_205908_00_054.insv").to_string_lossy()]})).unwrap();
+    let item = filmcraft_project::ItemId(r["items"][0].as_u64().unwrap());
+    assert!(s.project.item(item).unwrap().as_media().unwrap().proxy.is_some(), "the LRV is attached on import");
+    assert!(!s.media.use_proxies(), "the premise: proxies are off");
+    let t = FrameRate::FPS_25.tick_of(1);
+    let mean = |src: filmcraft_media::SharedSource| -> u64 {
+        let l = src.video_frame(FrameRequest::full(t)).expect("frame").luma8();
+        l.iter().map(|&x| u64::from(x)).sum::<u64>() / l.len() as u64
+    };
+    // the synthetic proxy's circles are one shade dimmer, so a dimmer frame is the proxy's
+    let monitor = mean(s.media.source_for(&s.project, item, &*s.services).expect("monitor source"));
+    let export = mean(s.media.full_res_source(&s.project, item, &*s.services).expect("export source"));
+    assert!(monitor < export, "the monitors read the camera proxy ({monitor}), export the recording ({export})");
+    let mut prefs = s.prefs.clone();
+    prefs.media.camera_360_proxies = false;
+    s.set_prefs(prefs).unwrap();
+    let off = mean(s.media.source_for(&s.project, item, &*s.services).expect("monitor source"));
+    assert_eq!(off, export, "with the setting off the monitors read the recording");
+    let _ = std::fs::remove_dir_all(&root);
+}
