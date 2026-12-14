@@ -274,6 +274,7 @@ pub(super) fn reframes() -> Vec<EffectDef> {
                     "4K 9:16 (2160x3840)",
                     "4K 1:1 (2160x2160)",
                     "4K 2.35:1 (3840x1634)",
+                    "Sequence Frame",
                 ],
                 0,
             ),

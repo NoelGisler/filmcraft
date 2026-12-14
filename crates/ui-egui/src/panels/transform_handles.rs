@@ -15,7 +15,13 @@
 //! dragging a corner moves that corner, and dragging inside moves all four, through
 //! `effects.setParam` in the same way.
 //!
-//! Automation keys: the boxes' parts under `program.transform` and `program.cornerPin`.
+//! Sphere Reframe gets a look-around box over the whole frame while it is the selected effect:
+//! dragging inside it, or moving it with the arrow keys, turns Pan and Tilt as if the picture were
+//! grabbed, so the view keeps turning round the sphere instead of sliding the flat picture off the
+//! frame. A frame's width of travel turns the view by its FOV.
+//!
+//! Automation keys: the boxes' parts under `program.transform`, `program.cornerPin` and
+//! `program.sphereLook`.
 
 use craft::behavior::EditEvent;
 use craft::behavior::geometry::{BoxAllow, BoxHandles, BoxPart, BoxRules, BoxState, Homography, ScaleOrigin, TransformMode};
@@ -35,6 +41,8 @@ use crate::state::Tool;
 const MERGE: &str = "programTransform";
 /// The same for a Corner Pin corner.
 const PIN_MERGE: &str = "programCornerPin";
+/// The same for Sphere Reframe's look-around.
+const LOOK_MERGE: &str = "programSphereLook";
 /// Corner Pin's corners, in the order of the box's (TL, TR, BR, BL).
 const PIN_CORNERS: [&str; 4] = ["upper_left", "upper_right", "lower_right", "lower_left"];
 
@@ -192,6 +200,9 @@ pub(crate) fn canvas_controls(app: &mut FilmcraftApp, ui: &mut egui::Ui, frame: 
     }
     if let Some((sel, pins)) = selected_pins(app, frame) {
         pin_box(app, ui, room, sel, pins);
+    }
+    if let Some((sel, look)) = selected_look(app, frame) {
+        look_box(app, ui, room, sel, look);
     }
 }
 
@@ -407,6 +418,88 @@ fn pin_changes(pins: &Pins, part: BoxPart, start: &BoxState, now: &BoxState) -> 
         .collect()
 }
 
+/// Sphere Reframe's aim at the press and the frame it is dragged across.
+#[derive(Clone, Copy, Debug)]
+struct Look {
+    pan: f64,
+    tilt: f64,
+    /// Degrees the view turns per document unit of travel: the FOV across the frame's width.
+    per_unit: f64,
+    /// The sequence frame in document units.
+    frame: DocRect,
+}
+
+/// The selected Sphere Reframe's aim, while it is the selected effect of a clip under the playhead.
+fn selected_look(app: &FilmcraftApp, frame: (u32, u32)) -> Option<(Target, Look)> {
+    let (sel, it, e, _) = selected_effect(app).filter(|s| s.3.id == "vr_insta360_reframe")?;
+    let mt = it.effect_time_at(app.session.playhead());
+    let doc = canvas_square(app).apply(Vec2::new(f64::from(frame.0), f64::from(frame.1)));
+    let (pan, tilt, fov) = (e.f64_at("pan", mt), e.f64_at("tilt", mt), e.f64_at("fov", mt));
+    let per_unit = fov / doc.x;
+    [pan, tilt, per_unit].iter().all(|v| v.is_finite()).then_some((sel, Look { pan, tilt, per_unit, frame: DocRect::new(0.0, 0.0, doc.x, doc.y) }))
+}
+
+/// The look-around box: a drag inside the frame, or an arrow key, turns Pan and Tilt.
+fn look_box(app: &mut FilmcraftApp, ui: &mut egui::Ui, room: egui::Rect, sel: Target, look: Look) {
+    // The frame stays put while the view turns, but the box must be handed back the state it moved to while its drag
+    // runs (another state cancels the drag): that state is kept in the canvas's memory until the drag ends.
+    let memory = ui.scope_id().with("sphereLook").with(sel);
+    let still = BoxState::from_rect(look.frame);
+    let state = ui.data(|d| d.get_temp::<BoxState>(memory)).unwrap_or(still);
+    let rules = BoxRules::default().with_allow(BoxAllow::new(false, false, false)).with_handles(BoxHandles::Corners);
+    let out = TransformBox::new(tl!("Look Around"), Bind::given(state), look.frame, 0.0)
+        .automation_key("program.sphereLook")
+        .rules(rules)
+        .reference_point(false)
+        .handle_placement(HandlePlacement::InView)
+        .handle_bounds(shown_frame(ui))
+        .press_data(look)
+        .show_at(ui, room);
+    let start = out.press_state.unwrap_or(state);
+    let from = out.press_data::<Look>().unwrap_or(look);
+    let part = out.held.or(out.picked).unwrap_or(BoxPart::Inside);
+    let target = json!({"clip": sel.0.0, "effect": sel.1});
+    for event in out.edit.events {
+        match event {
+            EditEvent::Commit { .. } | EditEvent::Cancel { .. } => {
+                ui.data_mut(|d| d.remove::<BoxState>(memory));
+                crate::value_edit::track(app, &event);
+                continue;
+            }
+            EditEvent::Set { .. } => ui.data_mut(|d| d.remove::<BoxState>(memory)),
+            _ => {}
+        }
+        let now = event.value().copied().unwrap_or(start);
+        if !matches!(event, EditEvent::Set { .. }) {
+            ui.data_mut(|d| d.insert_temp(memory, now));
+        }
+        let changes = look_changes(&from, part, &start, &now);
+        run_changes(app, event.map(|_| ()), &target, changes, LOOK_MERGE);
+    }
+}
+
+/// Pan and Tilt for the look-around box moved from `start` to `now`: the picture follows the pointer, so a drag to
+/// the right brings in what was to the left (a larger Pan) and a drag down brings in what was above (a larger Tilt).
+/// Only the inside turns the view; a corner does nothing.
+fn look_changes(look: &Look, part: BoxPart, start: &BoxState, now: &BoxState) -> Vec<(&'static str, Value)> {
+    if part != BoxPart::Inside {
+        return Vec::new();
+    }
+    let moved = now.pivot - start.pivot;
+    let pan = look.pan + moved.x * look.per_unit;
+    let tilt = look.tilt + moved.y * look.per_unit;
+    // the ranges Effect Controls' fields take. Pan is not folded back into one turn: a keyframe at 170° and one
+    // dragged on to 190° glide across the back rather than the long way round.
+    let mut out = Vec::new();
+    if moved.x != 0.0 && pan.is_finite() {
+        out.push(("pan", json!(pan.clamp(-36_000.0, 36_000.0))));
+    }
+    if moved.y != 0.0 && tilt.is_finite() {
+        out.push(("tilt", json!(tilt.clamp(-90.0, 90.0))));
+    }
+    out
+}
+
 /// The top-most clip at the playhead whose picture is under the document point `p`.
 fn clip_under(app: &FilmcraftApp, p: Vec2) -> Option<ClipId> {
     let seq = app.session.active_sequence()?;
@@ -419,4 +512,30 @@ fn clip_under(app: &FilmcraftApp, p: Vec2) -> Option<ClipId> {
         let at = m.inverse()?.apply(p);
         (at.x >= 0.0 && at.y >= 0.0 && at.x <= f64::from(size.0) && at.y <= f64::from(size.1)).then_some(it.id)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn look() -> Look {
+        Look { pan: 170.0, tilt: 0.0, per_unit: 0.05, frame: DocRect::new(0.0, 0.0, 1920.0, 1080.0) }
+    }
+
+    fn value(changes: &[(&'static str, Value)], id: &str) -> Option<f64> {
+        changes.iter().find(|(p, _)| *p == id).and_then(|(_, v)| v.as_f64())
+    }
+
+    /// The picture follows the pointer round the sphere: a drag to the right keeps turning Pan
+    /// past 180° (no end to stop at), a drag down raises Tilt, and Tilt stops at the pole.
+    #[test]
+    fn dragging_the_view_turns_round_the_sphere() {
+        let start = BoxState::from_rect(look().frame);
+        let right = look_changes(&look(), BoxPart::Inside, &start, &start.moved(craft::behavior::kurbo::Vec2::new(400.0, 0.0)));
+        assert!(value(&right, "pan").is_some_and(|p| p > 180.0), "{right:?}");
+        assert!(value(&right, "tilt").is_none(), "a level drag leaves Tilt alone");
+        let down = look_changes(&look(), BoxPart::Inside, &start, &start.moved(craft::behavior::kurbo::Vec2::new(0.0, 10_000.0)));
+        assert!(value(&down, "tilt").is_some_and(|t| t > 0.0 && t <= 90.0), "{down:?}");
+        assert!(look_changes(&look(), BoxPart::Corner(0), &start, &start.moved(craft::behavior::kurbo::Vec2::new(5.0, 5.0))).is_empty());
+    }
 }
