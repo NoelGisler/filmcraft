@@ -1,11 +1,12 @@
 //! Stitch an Insta360 `.insv` to an equirectangular frame: `cargo run --release -p
-//! filmcraft-codecs --example insv_stitch -- in.insv [out.ppm] [seconds]`.
+//! filmcraft-codecs --example insv_stitch -- in.insv [out.ppm] [seconds] [frames] [scale]`.
 //!
 //! Opens the file with a random-access reader (the INSV source decodes both fisheye
 //! tracks and projects them with the trailer's factory calibration; the parts of a
 //! spanned recording — `VID_…_00_054.insv`, `…_055`, … — are joined into one clip),
 //! grabs the frame at `seconds` (default: 30% in) and writes it as binary PPM.
-//! Prints the container, size and rate.
+//! Prints the container, size and rate. `scale` (default 1) asks for a reduced picture as a
+//! monitor does, which stitches at that size with the preview seam.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use filmcraft_media::{MediaError, SharedSource};
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: insv_stitch in.insv [out.ppm] [seconds]");
+        eprintln!("usage: insv_stitch in.insv [out.ppm] [seconds] [frames] [scale]");
         std::process::exit(2);
     }
     let path = Path::new(&args[1]);
@@ -39,8 +40,10 @@ fn main() {
     // Optional 4th arg: decode that many CONSECUTIVE frames from t (the seam's
     // temporal smoothing only engages when frames arrive in order, as in playback).
     let frames: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1).clamp(1, 600);
+    let scale: f32 = args.get(5).and_then(|s| s.parse().ok()).filter(|s: &f32| s.is_finite()).unwrap_or(1.0).clamp(1.0 / 64.0, 1.0);
+    let req = |time| filmcraft_media::FrameRequest { time, scale };
     let dt = filmcraft_time::FrameRate { num: v.frame_rate.num.max(1), den: v.frame_rate.den.max(1) }.frame_duration();
-    let mut f = match src.video_frame(filmcraft_media::FrameRequest::full(t)) {
+    let mut f = match src.video_frame(req(t)) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");
@@ -50,7 +53,7 @@ fn main() {
     for i in 0..frames {
         if i > 0 {
             let ti = filmcraft_time::Tick(t.0.saturating_add((i as i64).saturating_mul(dt.0)));
-            f = match src.video_frame(filmcraft_media::FrameRequest::full(ti)) {
+            f = match src.video_frame(req(ti)) {
                 Ok(f) => f,
                 Err(e) => {
                     eprintln!("{e}");
