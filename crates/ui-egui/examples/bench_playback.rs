@@ -8,5 +8,8 @@ mod fixtures;
 mod playback;
 
 fn main() {
+    // as the desktop app: OS hardware decoders in front of ours (without this the bench timed
+    // software decoding where the app decodes on the GPU)
+    filmcraft_platform::register();
     playback::cli_main();
 }
