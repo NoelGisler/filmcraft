@@ -1,13 +1,19 @@
 //! The dual-fisheye → equirectangular stitch: the calibrated seam-free projection of
-//! Insta360 INSV lens circles (the job of the Insta360 Reframe plugin).
+//! two back-to-back lens circles, whatever camera recorded them.
 //!
-//! Each fisheye is an MEI (unified) projection: a ray from the sphere centre is rotated
-//! into the lens frame, intersects the unit sphere shifted by the mirror parameter `xi`,
-//! and the normalised point is distorted with the Brown coefficients before the
-//! intrinsics map it to the circle. The factory calibration in the INSV trailer gives
-//! `xi`, the focal lengths, the principal point, the distortion and the lens pose, so the
-//! projection is exact — unlike ffmpeg's `dfisheye`, which assumes a tangent 180°
-//! hemisphere and misprojects the overlap band where both lenses see the scene.
+//! The stitch knows lenses only as [`FisheyeLens`]: intrinsics in circle pixels, a
+//! [`FisheyeProjection`] and a pose. Each camera's reader turns its own calibration into
+//! that (Insta360's INSV trailer in `insta360`), so a new camera needs a reader, not a
+//! new stitch. One projection is known so far:
+//!
+//! - [`FisheyeProjection::Unified`] (MEI): a ray from the sphere centre is rotated into the
+//!   lens frame, intersects the unit sphere shifted by the mirror parameter `xi`, and the
+//!   normalised point is distorted with the Brown coefficients before the intrinsics map it
+//!   to the circle (Insta360).
+//!
+//! With the factory calibration the projection is exact — unlike ffmpeg's `dfisheye`,
+//! which assumes a tangent 180° hemisphere and misprojects the overlap band where both
+//! lenses see the scene.
 //!
 //! The two circles are projected onto the sphere and crossfaded across that band
 //! (`FEATHER_DEG` of longitude around each seam), with a per-lens luma gain measured over
@@ -180,11 +186,87 @@ pub fn equirect_size(circle: u32) -> (u32, u32) {
     (w, w / 2)
 }
 
+/// How a fisheye lens maps a ray in its own frame (x right, y down, z along the axis) to
+/// normalised image coordinates; [`FisheyeLens`] scales them to the circle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FisheyeProjection {
+    /// The unified (MEI) model: mirror parameter `xi` (> 1 for these lenses), radial `k1`
+    /// to `k3` and tangential `p1`, `p2` Brown distortion.
+    Unified { xi: f64, k1: f64, k2: f64, k3: f64, p1: f64, p2: f64 },
+}
+
+/// One lens of a dual-fisheye camera as the stitch uses it: intrinsics in pixels of its
+/// own square circle (the decoded picture of that lens), its projection, its pose and its
+/// position on the rig.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FisheyeLens {
+    pub fx: f64,
+    pub fy: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub projection: FisheyeProjection,
+    /// Rotates a sphere ray (x right, y down, z ahead of the camera, so lon 0 is the front
+    /// lens's view) into this lens's frame. The rear lens's carries the half turn.
+    pub rotation: [[f64; 3]; 3],
+    /// The lens's position on the rig, metres; zero when the camera does not say (the two
+    /// lenses are then treated as co-located).
+    pub offset: [f64; 3],
+}
+
+impl FisheyeLens {
+    /// Whether the intrinsics can project at all (positive focal lengths, a mirror
+    /// parameter the unified model accepts, finite numbers).
+    fn usable(&self) -> bool {
+        let finite = [self.fx, self.fy, self.cx, self.cy].iter().all(|v| v.is_finite());
+        let model = match self.projection {
+            FisheyeProjection::Unified { xi, .. } => xi.is_finite() && xi > 1.0,
+        };
+        finite && model && self.fx > 0.0 && self.fy > 0.0
+    }
+
+    /// Where the unit ray `(x, y, z)` in the lens frame lands in the circle, in pixels, or
+    /// None when the lens cannot see it.
+    fn project(&self, x: f64, y: f64, z: f64) -> Option<(f64, f64)> {
+        let (xd, yd) = match self.projection {
+            FisheyeProjection::Unified { xi, k1, k2, k3, p1, p2 } => {
+                let den = z + xi;
+                if den <= 1e-6 || z <= -1.0 / xi {
+                    return None;
+                }
+                let (u, v) = (x / den, y / den);
+                let r2 = u * u + v * v;
+                let rad = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+                (u * rad + 2.0 * p1 * u * v + p2 * (r2 + 2.0 * u * u), v * rad + p1 * (r2 + 2.0 * v * v) + 2.0 * p2 * u * v)
+            }
+        };
+        Some((self.fx * xd + self.cx, self.fy * yd + self.cy))
+    }
+}
+
+/// `Ry(yaw) · Rx(pitch)`, radians — the pose convention of calibrations that give a lens's
+/// yaw and pitch (the sphere ray is rotated into the lens frame by it).
+pub fn rot_yx(yaw: f64, pitch: f64) -> [[f64; 3]; 3] {
+    let (sy, cy) = yaw.sin_cos();
+    let (sx, cx) = pitch.sin_cos();
+    [[cy, sy * sx, sy * cx], [0.0, cx, -sx], [-sy, cy * sx, cy * cx]]
+}
+
+/// The matrix product `a · b`.
+pub fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut o = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            o[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    o
+}
+
 impl Stitch {
     /// Bake the remap of two same-size circles to `w`×`h` (even, 2:1). `lenses` are the
     /// calibration scaled to the circle, in stream order (lens 0 = left = front). `chroma`
     /// is the source's format, which the output keeps.
-    pub fn bake(lenses: &[filmcraft_insta360::Lens; 2], circle: u32, w: usize, h: usize, chroma: Chroma) -> Option<Self> {
+    pub fn bake(lenses: &[FisheyeLens; 2], circle: u32, w: usize, h: usize, chroma: Chroma) -> Option<Self> {
         if w < 16 || h < 8 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || circle < 8 || w.checked_mul(h)?.checked_mul(2)? > MAX_PIXELS {
             return None;
         }
@@ -199,10 +281,10 @@ impl Stitch {
         // so a point at Z projects to the same equirect column from both, which is
         // where the vendor SDK places a near object.
         let k = stitch_inv_depth();
-        let mid = [(lenses[0].tx + lenses[1].tx) / 2.0, (lenses[0].ty + lenses[1].ty) / 2.0, (lenses[0].tz + lenses[1].tz) / 2.0];
+        let mid = [0, 1, 2].map(|a| (lenses[0].offset[a] + lenses[1].offset[a]) / 2.0);
         for (i, lens) in lenses.iter().enumerate() {
-            let r = rotation_for(*lens, i);
-            let base = [(lens.tx - mid[0]) * k, (lens.ty - mid[1]) * k, (lens.tz - mid[2]) * k];
+            let r = lens.rotation;
+            let base = [0, 1, 2].map(|a| (lens.offset[a] - mid[a]) * k);
             for p in 0..3 {
                 let (ssx, ssy) = if p == 0 { (0, 0) } else { (sw, sh) };
                 let (pw, ph) = (w >> ssx, h >> ssy);
@@ -603,10 +685,10 @@ struct PlaneGeom {
 
 /// Bake one lens's remap of one plane at its own subsampling. The feather side comes
 /// from the rotation `r`: each lens owns the scene near its own axis (see `bake_plane`).
-fn bake_plane(lens: &filmcraft_insta360::Lens, r: &[[f64; 3]; 3], base: [f64; 3], g: PlaneGeom) -> Option<PlaneMap> {
+fn bake_plane(lens: &FisheyeLens, r: &[[f64; 3]; 3], base: [f64; 3], g: PlaneGeom) -> Option<PlaneMap> {
     let PlaneGeom { circle, pw, ph, ssx, ssy } = g;
-    let (fx, fy, cx, cy, xi) = (lens.fx, lens.fy, lens.cx, lens.cy, lens.xi);
-    if !xi.is_finite() || xi <= 1.0 || fx <= 0.0 || fy <= 0.0 || pw == 0 || ph == 0 {
+    let (cx, cy) = (lens.cx, lens.cy);
+    if !lens.usable() || pw == 0 || ph == 0 {
         return None;
     }
     // The lens's baseline offset in its own frame (rotated once): the sampling ray
@@ -662,56 +744,29 @@ fn bake_plane(lens: &filmcraft_insta360::Lens, r: &[[f64; 3]; 3], base: [f64; 3]
             let (px, py, pz) = (xs - bx, ys - by, zs - bz);
             let pnrm = (px * px + py * py + pz * pz).max(1e-10).sqrt();
             let (px, py, pz) = (px / pnrm, py / pnrm, pz / pnrm);
-            let den = pz + xi;
-            if den > 1e-6 && pz > -1.0 / xi && owns > 0.0 {
-                let (u, v) = (px / den, py / den);
-                let r2 = u * u + v * v;
-                let rad = 1.0 + lens.k1 * r2 + lens.k2 * r2 * r2 + lens.k3 * r2 * r2 * r2;
-                let xd = u * rad + 2.0 * lens.p1 * u * v + lens.p2 * (r2 + 2.0 * u * u);
-                let yd = v * rad + lens.p1 * (r2 + 2.0 * v * v) + 2.0 * lens.p2 * u * v;
-                let (sx, sy) = (fx * xd + cx, fy * yd + cy);
-                if sx >= 0.0 && sx < lim && sy >= 0.0 && sy < lim && (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy) < edge2 {
-                    // circle luma coordinates → this plane's coordinates, then a packed
-                    // bilinear sample (top-left index + 8.8 weights + neighbour steps)
-                    let (fxp, fyp) = ((sx - q * 0.5 + 0.5) / q, (sy - sq * 0.5 + 0.5) / sq);
-                    let (x0, y0) = (fxp.floor().max(0.0) as usize, fyp.floor().max(0.0) as usize);
-                    let (x0, y0) = (x0.min(sw - 1), y0.min(sh - 1));
-                    let (tx, ty) = ((fxp - x0 as f64).clamp(0.0, 1.0), (fyp - y0 as f64).clamp(0.0, 1.0));
-                    let (dx, dy) = (if x0 < sw - 1 { 1 } else { 0 }, if y0 < sh - 1 { 1 } else { 0 });
-                    let (i, g) = pack(y0 * sw + x0, (tx * 256.0).round() as u32, (ty * 256.0).round() as u32, dx, dy);
-                    idx[at] = i;
-                    wgt[at] = g;
-                    w[at] = (owns * 255.0).round() as u8;
-                }
+            if owns > 0.0
+                && let Some((sx, sy)) = lens.project(px, py, pz)
+                && sx >= 0.0
+                && sx < lim
+                && sy >= 0.0
+                && sy < lim
+                && (sx - cx) * (sx - cx) + (sy - cy) * (sy - cy) < edge2
+            {
+                // circle luma coordinates → this plane's coordinates, then a packed
+                // bilinear sample (top-left index + 8.8 weights + neighbour steps)
+                let (fxp, fyp) = ((sx - q * 0.5 + 0.5) / q, (sy - sq * 0.5 + 0.5) / sq);
+                let (x0, y0) = (fxp.floor().max(0.0) as usize, fyp.floor().max(0.0) as usize);
+                let (x0, y0) = (x0.min(sw - 1), y0.min(sh - 1));
+                let (tx, ty) = ((fxp - x0 as f64).clamp(0.0, 1.0), (fyp - y0 as f64).clamp(0.0, 1.0));
+                let (dx, dy) = (if x0 < sw - 1 { 1 } else { 0 }, if y0 < sh - 1 { 1 } else { 0 });
+                let (i, g) = pack(y0 * sw + x0, (tx * 256.0).round() as u32, (ty * 256.0).round() as u32, dx, dy);
+                idx[at] = i;
+                wgt[at] = g;
+                w[at] = (owns * 255.0).round() as u8;
             }
         }
     }
     Some(PlaneMap { idx, wgt, w, pw, ph, sw, sh })
-}
-
-/// Rotate the sphere ray into the lens frame: yaw/pitch from the calibration (the
-/// firmware de-rolls the image, so `roll` describes the sensor mount, not the picture),
-/// plus a half turn for the rear lens (index 1, the right circle, facing −Z).
-fn rotation_for(lens: filmcraft_insta360::Lens, index: usize) -> [[f64; 3]; 3] {
-    let r = rot_yx(lens.yaw.to_radians(), lens.pitch.to_radians());
-    if index == 1 { mat_mul(&rot_yx(std::f64::consts::PI, 0.0), &r) } else { r }
-}
-
-/// Ry(yaw) @ Rx(pitch) — the convention the reference stitchers use.
-fn rot_yx(yaw: f64, pitch: f64) -> [[f64; 3]; 3] {
-    let (sy, cy) = yaw.sin_cos();
-    let (sx, cx) = pitch.sin_cos();
-    [[cy, sy * sx, sy * cx], [0.0, cx, -sx], [-sy, cy * sx, cy * cx]]
-}
-
-fn mat_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut o = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            o[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-        }
-    }
-    o
 }
 
 /// The three 8-bit planes of a decoded frame: borrowed when the frame already holds them
@@ -3066,26 +3121,32 @@ mod tests {
         seam_cut(&grid, b, bw, h, true).map(|(_, path)| path).unwrap_or_else(|| seam_path(&grid, bw, h))
     }
 
-    fn lens(xi: f64, fx: f64, half: f64, yaw: f64) -> filmcraft_insta360::Lens {
-        filmcraft_insta360::Lens {
-            xi,
-            fx,
-            fy: fx,
-            cx: half,
-            cy: half,
-            yaw,
-            pitch: 0.0,
-            roll: 0.0,
-            k1: 0.0,
-            k2: 0.0,
-            k3: 0.0,
-            p1: 0.0,
-            p2: 0.0,
-            tx: 0.0,
-            ty: 0.0,
-            tz: 0.0,
-            sensor_w: 2 * half as u32,
-            sensor_h: half as u32,
+    /// A unified-model lens with no distortion at `yaw` degrees (the caller's index decides
+    /// front or rear, as the Insta360 reader does).
+    fn lens(xi: f64, fx: f64, half: f64, yaw: f64) -> UnposedLens {
+        UnposedLens { xi, fx, half, yaw }
+    }
+
+    #[derive(Clone, Copy)]
+    struct UnposedLens {
+        xi: f64,
+        fx: f64,
+        half: f64,
+        yaw: f64,
+    }
+
+    impl UnposedLens {
+        fn posed(self, index: usize) -> FisheyeLens {
+            let r = rot_yx(self.yaw.to_radians(), 0.0);
+            FisheyeLens {
+                fx: self.fx,
+                fy: self.fx,
+                cx: self.half,
+                cy: self.half,
+                projection: FisheyeProjection::Unified { xi: self.xi, k1: 0.0, k2: 0.0, k3: 0.0, p1: 0.0, p2: 0.0 },
+                rotation: if index == 1 { mat_mul(&rot_yx(std::f64::consts::PI, 0.0), &r) } else { r },
+                offset: [0.0; 3],
+            }
         }
     }
 
@@ -3190,7 +3251,7 @@ mod tests {
         let l0 = lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36);
         let l1 = lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, -0.49);
         let (w, h) = (128usize, 64usize);
-        let s = Stitch::bake(&[l0, l1], c as u32, w, h, Chroma::C420).expect("bake");
+        let s = Stitch::bake(&[l0.posed(0), l1.posed(1)], c as u32, w, h, Chroma::C420).expect("bake");
         let f = s.apply(&SeamState::new(), &circle(true), &circle(false)).expect("front object");
         let PixelData::Yuv8 { planes, .. } = &f.data else { panic!("yuv") };
         // the front lens's object lands at lon 0 (centre column), equator row
@@ -3215,7 +3276,7 @@ mod tests {
         let l0 = lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36);
         let l1 = lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, -0.49);
         let (w, h) = (128usize, 64usize);
-        let s = Stitch::bake(&[l0, l1], c as u32, w, h, Chroma::C420).expect("bake");
+        let s = Stitch::bake(&[l0.posed(0), l1.posed(1)], c as u32, w, h, Chroma::C420).expect("bake");
         // Top row (near the zenith): the front lens's weight must stay near 50/50
         // across the whole row. The old longitude model gave it 255 at lon 0 and 0
         // at lon ±180 (a hard split of one point); the ray-angle model keeps every
@@ -3494,7 +3555,7 @@ mod tests {
         };
         let l0 = lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36);
         let l1 = lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, -0.49);
-        let s = Stitch::bake(&[l0, l1], c as u32, w, h, Chroma::C420).expect("bake");
+        let s = Stitch::bake(&[l0.posed(0), l1.posed(1)], c as u32, w, h, Chroma::C420).expect("bake");
         // The bar appears in both circles at the same pixel column: the two renders
         // disagree in the band (parallax). Count bright runs along the equator in the
         // lon +90 band: a ghost is two runs, an aligned blend is one.
@@ -3512,12 +3573,12 @@ mod tests {
     #[test]
     fn bake_refuses_damaged_input() {
         let l = lens(1.948170, 40.0, 32.0, 0.0);
-        assert!(Stitch::bake(&[l, l], 64, 128, 64, Chroma::C420).is_some());
+        assert!(Stitch::bake(&[l.posed(0), l.posed(1)], 64, 128, 64, Chroma::C420).is_some());
         // xi <= 1 cannot drive the unified projection
         let bad = lens(0.5, 40.0, 32.0, 0.0);
-        assert!(Stitch::bake(&[bad, bad], 64, 128, 64, Chroma::C420).is_none());
+        assert!(Stitch::bake(&[bad.posed(0), bad.posed(1)], 64, 128, 64, Chroma::C420).is_none());
         // a size past the pixel cap
-        assert!(Stitch::bake(&[l, l], 64, 1 << 20, 1 << 20, Chroma::C420).is_none());
+        assert!(Stitch::bake(&[l.posed(0), l.posed(1)], 64, 1 << 20, 1 << 20, Chroma::C420).is_none());
     }
 
     /// The decision lattice: the full stitch's band decides at its own scale
@@ -3587,8 +3648,8 @@ mod tests {
     #[test]
     fn baseline_shifts_the_seam_sample_to_the_reconciled_point() {
         let g = PlaneGeom { circle: 64, pw: 64, ph: 32, ssx: 0, ssy: 0 };
-        let l = lens(1.948170, 32.0, 32.0, 0.0);
-        let r = rotation_for(l, 0);
+        let l = lens(1.948170, 32.0, 32.0, 0.0).posed(0);
+        let r = l.rotation;
         let m0 = bake_plane(&l, &r, [0.0, 0.0, 0.0], g).expect("bake");
         let m1 = bake_plane(&l, &r, [0.0, 0.0, 0.1], g).expect("bake");
         // lon +90 is x = 3/4 pw; the equator is y = ph/2. The ray there is world +X.
@@ -3649,7 +3710,10 @@ mod tests {
         let c = 64usize;
         let (w, h) = (128usize, 64usize);
         let s = Stitch::bake(
-            &[lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36), lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36 + std::f64::consts::PI)],
+            &[
+                lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36).posed(0),
+                lens(1.948170, c as f64 * 0.77, c as f64 * 0.5, 0.36 + std::f64::consts::PI).posed(1),
+            ],
             c as u32,
             w,
             h,
