@@ -3,13 +3,15 @@
 //!
 //! The stitch knows lenses only as [`FisheyeLens`]: intrinsics in circle pixels, a
 //! [`FisheyeProjection`] and a pose. Each camera's reader turns its own calibration into
-//! that (Insta360's INSV trailer in `insta360`), so a new camera needs a reader, not a
-//! new stitch. One projection is known so far:
+//! that (Insta360's INSV trailer in `insta360`, DJI's Osmo 360 metadata track in `osv`),
+//! so a new camera needs a reader, not a new stitch. Two projections are known:
 //!
 //! - [`FisheyeProjection::Unified`] (MEI): a ray from the sphere centre is rotated into the
 //!   lens frame, intersects the unit sphere shifted by the mirror parameter `xi`, and the
 //!   normalised point is distorted with the Brown coefficients before the intrinsics map it
 //!   to the circle (Insta360).
+//! - [`FisheyeProjection::Equidistant`]: the ray's angle `θ` from the lens axis maps to
+//!   the radius `θ + k1 θ² + k2 θ³ + k3 θ⁴ + k4 θ⁵` (Osmo 360).
 //!
 //! With the factory calibration the projection is exact — unlike ffmpeg's `dfisheye`,
 //! which assumes a tangent 180° hemisphere and misprojects the overlap band where both
@@ -196,6 +198,12 @@ pub enum FisheyeProjection {
     /// The unified (MEI) model: mirror parameter `xi` (> 1 for these lenses), radial `k1`
     /// to `k3` and tangential `p1`, `p2` Brown distortion.
     Unified { xi: f64, k1: f64, k2: f64, k3: f64, p1: f64, p2: f64 },
+    /// The equidistant model with polynomial distortion of the angle from the axis: radius
+    /// `θ + k[0] θ² + k[1] θ³ + k[2] θ⁴ + k[3] θ⁵`, every power rather than Kannala–Brandt's
+    /// odd ones. The Osmo 360's coefficients only fit this way: read as Kannala–Brandt the
+    /// radius stops growing at 91° and folds back, short of the picture that reaches its
+    /// circle's edge, and the two lenses disagree across the whole overlap band.
+    Equidistant { k: [f64; 4] },
 }
 
 /// One lens of a dual-fisheye camera as the stitch uses it: intrinsics in pixels of its
@@ -223,6 +231,7 @@ impl FisheyeLens {
         let finite = [self.fx, self.fy, self.cx, self.cy].iter().all(|v| v.is_finite());
         let model = match self.projection {
             FisheyeProjection::Unified { xi, .. } => xi.is_finite() && xi > 1.0,
+            FisheyeProjection::Equidistant { k } => k.iter().all(|v| v.is_finite()),
         };
         finite && model && self.fx > 0.0 && self.fy > 0.0
     }
@@ -240,6 +249,16 @@ impl FisheyeLens {
                 let r2 = u * u + v * v;
                 let rad = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
                 (u * rad + 2.0 * p1 * u * v + p2 * (r2 + 2.0 * u * u), v * rad + p1 * (r2 + 2.0 * v * v) + 2.0 * p2 * u * v)
+            }
+            FisheyeProjection::Equidistant { k } => {
+                let rho = x.hypot(y);
+                let theta = rho.atan2(z);
+                // no real lens of this kind sees past ~110°, and the polynomial is not fitted there
+                if theta > 110f64.to_radians() {
+                    return None;
+                }
+                let td = theta * (1.0 + theta * (k[0] + theta * (k[1] + theta * (k[2] + theta * k[3]))));
+                if rho < 1e-12 { (0.0, 0.0) } else { (td * x / rho, td * y / rho) }
             }
         };
         Some((self.fx * xd + self.cx, self.fy * yd + self.cy))
@@ -3394,6 +3413,29 @@ mod tests {
                 offset: [0.0; 3],
             }
         }
+    }
+
+    /// The Osmo 360's factory distortion reaches its circle's edge: past the side (90°) the
+    /// radius keeps growing and stays inside the 3840 px picture, as the picture that fills the
+    /// circle out to ~1900 px shows. Read as Kannala–Brandt it would turn back at 91°.
+    #[test]
+    fn the_osmo_360_polynomial_reaches_past_the_side() {
+        let lens = FisheyeLens {
+            fx: 1048.83,
+            fy: 1048.71,
+            cx: 1910.28,
+            cy: 1913.68,
+            projection: FisheyeProjection::Equidistant { k: [0.0659, -0.00993, 0.0072, -0.00544] },
+            rotation: rot_yx(0.0, 0.0),
+            offset: [0.0; 3],
+        };
+        let radius = |deg: f64| {
+            let t = deg.to_radians();
+            lens.project(t.sin(), 0.0, t.cos()).map(|(u, v)| (u - lens.cx).hypot(v - lens.cy))
+        };
+        let (side, past) = (radius(90.0).expect("90°"), radius(97.0).expect("97°"));
+        assert!(past > side, "the radius grows past the side: {side} then {past}");
+        assert!(past < 1920.0 && side > 1600.0, "the band lands near the circle's edge: {side}..{past}");
     }
 
     /// The steepstep is a symmetric S-curve: fixed

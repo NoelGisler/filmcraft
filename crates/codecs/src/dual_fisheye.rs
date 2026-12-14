@@ -2,14 +2,15 @@
 //!
 //! A 360° camera with two back-to-back lenses writes its picture in one of two layouts:
 //!
-//! - two video tracks, one lens circle each ([`DualTrackFisheye`]: Insta360 INSV);
+//! - two video tracks, one lens circle each ([`DualTrackFisheye`]: Insta360 INSV, DJI
+//!   Osmo 360 OSV);
 //! - one video track holding both circles side by side ([`CirclePairFisheye`]: the
-//!   low-resolution proxies, Insta360 LRV).
+//!   low-resolution proxies, Insta360 LRV and DJI LRF).
 //!
 //! Both play as the stitched equirectangular picture when the camera's reader can say how
 //! its lenses project ([`FisheyeLens`]); without that, two tracks play side by side. The
 //! camera-specific parts (finding the file, reading the calibration, naming the format)
-//! live in each camera's module (`insta360`); this module never names a camera, so
+//! live in each camera's module (`insta360`, `osv`); this module never names a camera, so
 //! another one needs only a reader that hands over its lenses.
 
 use std::sync::{Arc, Mutex};

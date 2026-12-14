@@ -547,7 +547,7 @@ impl Mp4Source {
         Some(v)
     }
 
-    fn read(&self, track: usize, i: usize) -> crate::Result<Vec<u8>> {
+    pub(crate) fn read(&self, track: usize, i: usize) -> crate::Result<Vec<u8>> {
         self.file.read_sample(&self.bytes, track, i).map_err(|e| CodecError::Container(e.to_string()))
     }
 
