@@ -19,60 +19,31 @@
 //! stitch. The engine attaches LRVs as INSV items' proxies on import.
 
 use std::sync::Arc;
+
+use filmcraft_media::{MediaError, SharedSource};
+
+#[cfg(test)]
+use crate::dual_fisheye::{BakeKey, attitude_key, bake_key, hstack, stitch_pair};
+use crate::dual_fisheye::{CirclePairFisheye, DualTrackFisheye, FrontHalf, Level, LevelTrack};
+use crate::gyro::{self, AxisMap, Orientation};
+use crate::mp4::Mp4Source;
+#[cfg(test)]
+use crate::stitch::Stitch;
+use crate::stitch::{self, FisheyeLens, FisheyeProjection};
+use crate::{CodecError, Src};
+#[cfg(test)]
+use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+#[cfg(test)]
+use filmcraft_media::FrameRequest;
+use filmcraft_time::Tick;
+#[cfg(test)]
 use std::sync::Mutex;
 
-use filmcraft_frame::AudioBuffer;
-use filmcraft_frame::Chroma;
-use filmcraft_frame::PixelData;
-use filmcraft_frame::Region;
-use filmcraft_frame::VideoFrame;
-use filmcraft_media::FrameRequest;
-use filmcraft_media::MediaError;
-use filmcraft_media::MediaInfo;
-use filmcraft_media::MediaSource;
-use filmcraft_media::SharedSource;
-use filmcraft_time::Tick;
+/// An Insta360 INSV: the two fisheye tracks, stitched with the trailer's calibration.
+pub type InsvSource = DualTrackFisheye;
 
-use crate::CodecError;
-use crate::Src;
-use crate::gop::GopCache;
-use crate::gyro::AxisMap;
-use crate::gyro::Orientation;
-use crate::gyro::{self};
-use crate::mp4::Mp4Source;
-use crate::stitch::Stitch;
-use crate::stitch::{self};
-
-/// How an INSV's two lens circles are presented.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InsvLayout {
-    /// The two fisheye circles side by side (the raw dual-fisheye layout).
-    SideBySide,
-    /// Stitched to equirectangular with the factory calibration (the Reframe-plugin job).
-    Equirect,
-}
-
-/// The two fisheye tracks of an INSV file, decoded and placed side by side or stitched.
-pub struct InsvSource {
-    mp4: Mp4Source,
-    info: MediaInfo,
-    /// The second video track (the right lens) and its own decode cache.
-    second: usize,
-    second_cache: GopCache,
-    /// The stitch mode: equirect when the trailer carries a usable calibration.
-    layout: InsvLayout,
-    /// The calibration scaled to the decoded circle, for the stitch (lens 0 = left).
-    lenses: Option<[filmcraft_insta360::Lens; 2]>,
-    /// The square lens circle size, to scale the calibration and bake the maps.
-    circle: u32,
-    /// The baked remap, made on the first stitched frame (baking is ~100 ms).
-    stitch: Mutex<Option<(BakeKey, Arc<Stitch>)>>,
-    /// The turn every ray takes before the lens rotations, so the picture stands level: one
-    /// attitude for a still, one per frame for a take. See [`Level`].
-    level: Level,
-    /// This source's seam history (the bake is shared, the history is not).
-    seam: stitch::SeamState,
-}
+/// An Insta360 LRV proxy: one track holding both circles, stitched like its INSV.
+pub type LrvSource = CirclePairFisheye;
 
 /// Whether a source stands its picture up with its own gravity readings, or leaves it in the
 /// frame its calibration describes.
@@ -120,45 +91,21 @@ pub fn settled_attitude(motion: &filmcraft_insta360::SampleStream, axes: AxisMap
 
 /// The turn that stands a source's picture up, and how often it has to be asked for.
 ///
-/// `None` keeps the frame the calibration describes: a file whose trailer states no readings,
-/// and a measurement that wants the attitude tier out of the number ([`Levelling::Off`]).
-/// [`Settled`](Levelling::Settled) gives the whole file one turn; [`PerFrame`](Levelling::PerFrame)
-/// asks its gravity track at each frame's own moment, which buys a fresh bake with every answer
-/// (see [`BakeKey`]'s `attitude` for what that costs).
-#[derive(Clone, Debug, Default)]
-pub(crate) enum Level {
-    /// Nothing to level by.
-    #[default]
-    None,
-    /// One turn for the whole file, from where the sensor settled.
-    Settled(Orientation),
-    /// One turn per frame, read from the take's own gravity track.
-    Track(Arc<Gravity>),
-}
-
-impl Level {
-    /// What a file's records state, at the levelling a caller asked for.
-    ///
-    /// A track does not inherit the settled reading's steadiness gate: that gate exists because
-    /// a mean of a carried camera's readings cancels out and stops naming a direction, while a
-    /// track answers each frame off one reading at a time, so it keeps stating an attitude on a
-    /// take that was walked. Both say nothing (`None`) rather than guess at a pose with no
-    /// readings under it.
-    fn read(stream: &filmcraft_insta360::SampleStream, levelling: Levelling, axes: AxisMap) -> Level {
-        match levelling {
-            Levelling::Off => Self::None,
-            Levelling::Settled => settled_attitude(stream, axes).map_or(Self::None, Self::Settled),
-            Levelling::PerFrame => Gravity::new(stream, axes).map_or(Self::None, |g| Self::Track(Arc::new(g))),
-        }
-    }
-
-    /// The turn to bake the frame at media time `t` with.
-    fn attitude_at(&self, t: Tick) -> Orientation {
-        match self {
-            Self::None => Orientation::IDENTITY,
-            Self::Settled(a) => *a,
-            Self::Track(g) => g.attitude_at(t),
-        }
+/// [`Level::None`] keeps the frame the calibration describes: a file whose trailer states no
+/// readings, and a measurement that wants the attitude tier out of the number
+/// ([`Levelling::Off`]). [`Settled`](Levelling::Settled) gives the whole file one turn;
+/// [`PerFrame`](Levelling::PerFrame) asks its gravity track at each frame's own moment, which buys
+/// a fresh bake with every answer (see [`BakeKey`]'s `attitude` for what that costs).
+///
+/// A track does not inherit the settled reading's steadiness gate: that gate exists because a
+/// mean of a carried camera's readings cancels out and stops naming a direction, while a track
+/// answers each frame off one reading at a time, so it keeps stating an attitude on a take that
+/// was walked. Both say nothing rather than guess at a pose with no readings under it.
+pub(crate) fn level_of(stream: &filmcraft_insta360::SampleStream, levelling: Levelling, axes: AxisMap) -> Level {
+    match levelling {
+        Levelling::Off => Level::None,
+        Levelling::Settled => settled_attitude(stream, axes).map_or(Level::None, Level::Settled),
+        Levelling::PerFrame => Gravity::new(stream, axes).map_or(Level::None, |g| Level::Track(Arc::new(g))),
     }
 }
 
@@ -209,7 +156,9 @@ impl Gravity {
         }
         (!times_us.is_empty()).then_some(Gravity { times_us, accel_g, axes })
     }
+}
 
+impl LevelTrack for Gravity {
     /// The attitude of the frame at media time `t`: which way was up in the reading nearest that
     /// moment, stood on end. A reading of no direction (a dead axis, or a stream that only ever
     /// read nothing) answers identity, the same as a file with no track at all.
@@ -230,373 +179,78 @@ impl Gravity {
     }
 }
 
-impl InsvSource {
-    pub fn open(name: &str, reader: filmcraft_media::SharedReader) -> crate::Result<Self> {
-        Self::open_levelled(name, reader, Levelling::default(), AxisMap::default())
-    }
-
-    /// As [`InsvSource::open`], with the attitude tier decided: `Levelling::Off` plays the file in
-    /// the frame its own calibration describes, and `axes` names which way the file's sensor axes
-    /// point inside it (`gyro::AxisMap` — no file states that, so a sweep measures it). Both are
-    /// what a parity run switches to tell one tier's error from another's.
-    pub fn open_levelled(name: &str, reader: filmcraft_media::SharedReader, levelling: Levelling, axes: AxisMap) -> crate::Result<Self> {
-        let mp4 = Mp4Source::open_reader(name, reader.clone())?;
-        let meta = filmcraft_insta360::parse(&Src(reader.clone())).map_err(|e| CodecError::Container(e.to_string()))?;
-        let vtracks = mp4.video_tracks();
-        if vtracks.len() < 2 {
-            return Err(CodecError::Unsupported("not a dual-fisheye INSV".into()));
-        }
-        let (Some(a), Some(b)) = (mp4.info().video.clone(), mp4.track_video_size(vtracks[1])) else {
-            return Err(CodecError::Unsupported("dual-fisheye INSV without two video streams".into()));
-        };
-        if a.width != b.width || a.height != b.height || a.width == 0 || a.height == 0 {
-            return Err(CodecError::Unsupported("dual-fisheye INSV tracks differ in size".into()));
-        }
-        let mut video = a.clone();
-        let mut info = mp4.info().clone();
-        // the trailer's calibration, scaled to the decoded circle: with it the source
-        // stitches to equirectangular (the Reframe-plugin job); without, the two circles
-        // play side by side.
-        let lenses = meta
-            .as_ref()
-            .and_then(|m| m.lenses)
-            .filter(|_| a.width == a.height)
-            .and_then(|[l0, l1]| Some([l0.scale_to_circle(0, a.width)?, l1.scale_to_circle(1, a.width)?]));
-        let level = meta.as_ref().map(|m| Level::read(m.samples(), levelling, axes)).unwrap_or_default();
-        let layout = if lenses.is_some() { InsvLayout::Equirect } else { InsvLayout::SideBySide };
-        let (vw, vh) = match &lenses {
-            Some(_) => {
-                let (w, h) = stitch::equirect_size(a.width);
-                (w, h)
-            }
-            None => (a.width.saturating_add(b.width), a.height),
-        };
-        video.width = vw;
-        video.height = vh;
-        video.bitrate = match (a.bitrate, b.bitrate) {
-            (Some(x), Some(y)) => x.checked_add(y),
-            (x, y) => x.or(y),
-        };
-        info.video = Some(video);
-        info.container = match meta.as_ref().and_then(|m| m.model.as_deref()) {
-            Some(model) => format!("Insta360 INSV ({model})"),
-            None => "Insta360 INSV".into(),
-        };
-        let second_cache = GopCache::new(mp4.video_color());
-        Ok(Self {
-            mp4,
-            info,
-            second: vtracks[1],
-            second_cache,
-            layout,
-            lenses,
-            circle: a.width,
-            level,
-            stitch: Mutex::new(None),
-            seam: stitch::SeamState::new(),
-        })
-    }
-
-    fn second_frame(&self, t: Tick) -> crate::Result<Arc<VideoFrame>> {
-        let ti = self.second;
-        let ts = self.mp4.track_timescale(ti);
-        let late = filmcraft_media::cancel::catch_up().map(|m| (t - m).to_rational_round(1, ts));
-        self.second_cache.frame_late(&self.mp4.video_samples(ti), t.to_rational_round(1, ts), late)
-    }
-
-    /// Stitch two circles to equirect at frame time `t`, baking the remap once (lazily, on the
-    /// first frame) — unless the file states an attitude per frame, which asks for a fresh bake
-    /// as `t` moves. See [`Level`].
-    fn stitch_frames(&self, left: &VideoFrame, right: &VideoFrame, t: Tick) -> Result<Arc<VideoFrame>, MediaError> {
-        let lenses = self.lenses.as_ref().ok_or_else(|| MediaError::Decode("equirect layout without calibration".into()))?;
-        let (w, h) = self.info.video.as_ref().map(|v| (v.width, v.height)).unwrap_or((0, 0));
-        let attitude = self.level.attitude_at(t);
-        stitch_pair(&self.stitch, &self.seam, bake_key(lenses, self.circle, (w, h), attitude, left.chroma()), left, right)
+/// One trailer lens (already scaled to the circle) as the stitch takes it: the unified
+/// projection, posed by its yaw and pitch (the firmware de-rolls the image, so `roll`
+/// describes the sensor mount, not the picture), plus a half turn for the rear lens
+/// (`index` 1, facing −Z).
+fn fisheye(l: &filmcraft_insta360::Lens, index: usize) -> FisheyeLens {
+    let r = stitch::rot_yx(l.yaw.to_radians(), l.pitch.to_radians());
+    FisheyeLens {
+        fx: l.fx,
+        fy: l.fy,
+        cx: l.cx,
+        cy: l.cy,
+        projection: FisheyeProjection::Unified { xi: l.xi, k1: l.k1, k2: l.k2, k3: l.k3, p1: l.p1, p2: l.p2 },
+        rotation: if index == 1 { stitch::mat_mul(&stitch::rot_yx(std::f64::consts::PI, 0.0), &r) } else { r },
+        offset: [l.tx, l.ty, l.tz],
     }
 }
 
-/// Stitch two circles to equirect, baking the remap once (lazily, on the first
-/// frame) through the shared [`BAKES`] cache into `slot`. `lenses` are the
-/// calibration scaled to the `circle`-pixel circles, in the order [`Stitch::apply`]
-/// wants them: `left` = lens 0 = front, `right` = lens 1 = rear. `out` is the
-/// equirectangular size to bake for.
-/// A quaternion rounded to a hashable key: the same turn to a hundred-thousandth of a
-/// radian bakes to the same map, which is what a shared cache must not mix up.
-fn attitude_key(a: Orientation) -> [i32; 4] {
-    a.0.map(|v| (v * 100_000.0).round() as i32)
+/// Both trailer lenses (front first, scaled to the circle) as the stitch takes them
+/// ([`stitch::Stitch::bake`]).
+pub fn fisheye_pair(l: [filmcraft_insta360::Lens; 2]) -> [FisheyeLens; 2] {
+    [fisheye(&l[0], 0), fisheye(&l[1], 1)]
 }
 
-fn stitch_pair(
-    slot: &Mutex<Option<(BakeKey, Arc<Stitch>)>>,
-    seam: &stitch::SeamState,
-    key: BakeKey,
-    left: &VideoFrame,
-    right: &VideoFrame,
-) -> Result<Arc<VideoFrame>, MediaError> {
-    let s = {
-        let mut g = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match g.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone()) {
-            Some(s) => s,
-            None => {
-                let s = cached_bake(key.clone()).ok_or_else(|| MediaError::Decode("could not bake the Insta360 stitch".into()))?;
-                *g = Some((key, s.clone()));
-                s
-            }
-        }
+/// The trailer's lenses for a `circle`-pixel circle, if it carries a usable calibration.
+fn lenses_for(meta: Option<&filmcraft_insta360::Meta>, circle: u32) -> Option<[FisheyeLens; 2]> {
+    let [l0, l1] = meta?.lenses?;
+    Some(fisheye_pair([l0.scale_to_circle(0, circle)?, l1.scale_to_circle(1, circle)?]))
+}
+
+/// Open an INSV: its two video tracks, stitched to equirectangular with the trailer's
+/// calibration (or side by side without one). Unsupported when the file is not the
+/// dual-track layout, so the plain MP4 opener can take it.
+pub fn open_insv(name: &str, reader: filmcraft_media::SharedReader) -> crate::Result<InsvSource> {
+    open_insv_levelled(name, reader, Levelling::default(), AxisMap::default())
+}
+
+/// As [`open_insv`], with the attitude tier decided: `Levelling::Off` plays the file in the frame
+/// its own calibration describes, and `axes` names which way the file's sensor axes point inside
+/// it (`gyro::AxisMap` — no file states that, so a sweep measures it). Both are what a parity run
+/// switches to tell one tier's error from another's.
+pub fn open_insv_levelled(name: &str, reader: filmcraft_media::SharedReader, levelling: Levelling, axes: AxisMap) -> crate::Result<InsvSource> {
+    let mp4 = Mp4Source::open_reader(name, reader.clone())?;
+    let meta = filmcraft_insta360::parse(&Src(reader)).map_err(|e| CodecError::Container(e.to_string()))?;
+    let container = match meta.as_ref().and_then(|m| m.model.as_deref()) {
+        Some(model) => format!("Insta360 INSV ({model})"),
+        None => "Insta360 INSV".into(),
     };
-    s.apply(seam, left, right).ok_or_else(|| MediaError::Decode("Insta360 stitch failed".into()))
+    let level = meta.as_ref().map(|m| level_of(m.samples(), levelling, axes)).unwrap_or_default();
+    Ok(DualTrackFisheye::new(mp4, |circle| lenses_for(meta.as_ref(), circle), container)?.with_level(level))
 }
 
-/// The remap key for one lens pair at one geometry, level, chroma layout and seam belt.
-fn bake_key(lenses: &[filmcraft_insta360::Lens; 2], circle: u32, out: (u32, u32), attitude: Orientation, chroma: Chroma) -> BakeKey {
-    BakeKey { lenses: *lenses, circle, out, chroma, attitude: attitude_key(attitude), belt: stitch::Belt::measured() }
+/// Open an LRV, the low-resolution proxy the camera writes beside an INSV recording
+/// (`LRV_…_.lrv`): one H.264 track holding the two lens circles side by side in the
+/// *reverse* of the INSV's track order — left = rear, right = front, verified against both
+/// lenses' decoded tracks on X4 and X4 Air footage — with the same trailer and calibration.
+/// Without the trailer's calibration there is no projection to stitch by and the file is
+/// left to the MP4 opener (Unsupported).
+pub fn open_lrv(name: &str, reader: filmcraft_media::SharedReader) -> crate::Result<LrvSource> {
+    open_lrv_levelled(name, reader, Levelling::default(), AxisMap::default())
 }
 
-/// What a baked remap depends on: the calibration, the circle size, the equirect
-/// output size and the chroma layout. Every part of one spanned recording bakes
-/// identically from these.
-/// What a baked remap depends on: the calibration, the circle size, the equirect output
-/// size, the chroma layout and the attitude. Every part of one spanned recording bakes
-/// identically from these, which is why they travel together and why shared bakes are keyed
-/// this way.
-#[derive(Clone, PartialEq)]
-struct BakeKey {
-    lenses: [filmcraft_insta360::Lens; 2],
-    circle: u32,
-    out: (u32, u32),
-    chroma: Chroma,
-    /// How the band divides its seams (`stitch::Belt`): it changes the maps themselves, so a
-    /// measurement that switched it must not hand a frame the other law's remap.
-    belt: stitch::Belt,
-    /// The attitude's quaternion in units of a hundred-thousandth of a radian, so two sources
-    /// baking the same geometry at different levels cannot share one map.
-    ///
-    /// A take that re-levels frame to frame therefore re-bakes frame to frame, and a bake is a
-    /// serial sweep of the output: 2.2 s at the 3840×1920 an X4 take plays back at, 0.47 s at
-    /// 1920×960, both measured on this machine's release build. That is 50× a 24 fps frame
-    /// period, so per-frame levelling is what a parity run or a still can afford and live
-    /// playback cannot. The quantum is deliberately not coarsened to buy that back: measured on these
-    /// takes, neighbouring frames of the steadiest files still differ by 0.05°, so any quantum wide
-    /// enough to make a level take bake once would be handing frames to one another's remap — which
-    /// is the bug, just per-frame instead of per-file (§ docs/insta360-stitch.md). What has to
-    /// change is one map being warped into the next rather than a new one baked.
-    /// The quantum stays finer than any difference a real track has — the steadiest takes here still
-    /// move 0.05° between neighbouring frames, sixty times the quantum — because two frames that
-    /// differ at all must not be handed one another's remap.
-    attitude: [i32; 4],
-}
-
-impl BakeKey {
-    fn bake(&self) -> Option<Arc<Stitch>> {
-        let (w, h) = (usize::try_from(self.out.0).ok()?, usize::try_from(self.out.1).ok()?);
-        let a = Orientation(self.attitude.map(|v| f64::from(v) / 100_000.0));
-        Stitch::bake_turned(&self.lenses, self.circle, w, h, self.chroma, &a).map(Arc::new)
-    }
-}
-
-/// Recent bakes, as long as something still uses them. Playing a multi-part
-/// recording used to leave one ~240 MB remap set resident per part; every part
-/// of one recording bakes identically, so this cache hands one bake to all of
-/// them. Entries are `Weak`: a bake lives exactly as long as the sources
-/// referencing it (each part used to own a duplicate; now they share one), and
-/// once a recording is fully closed its entry dies here rather than pinning
-/// hundreds of megabytes until a capacity limit evicts it. A revisit after
-/// every holder is gone simply re-bakes (~1 s, amortised over the part it
-/// serves).
-static BAKES: Mutex<Vec<(BakeKey, std::sync::Weak<Stitch>)>> = Mutex::new(Vec::new());
-
-fn cached_bake(key: BakeKey) -> Option<Arc<Stitch>> {
-    let mut b = BAKES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    b.retain(|(_, w)| w.strong_count() > 0);
-    if let Some(i) = b.iter().position(|(k, _)| *k == key) {
-        let s = b[i].1.upgrade()?;
-        let e = b.remove(i);
-        b.insert(0, e);
-        return Some(s);
-    }
-    let s = key.bake()?;
-    b.insert(0, (key, std::sync::Arc::downgrade(&s)));
-    Some(s)
-}
-
-/// The low-resolution proxy the camera writes beside an INSV recording (`LRV_…_.lrv`):
-/// one H.264 track holding the two lens circles side by side in the *reverse* of the
-/// INSV's track order — left = rear, right = front, verified against both lenses'
-/// decoded tracks on X4 and X4 Air footage — with the same trailer and calibration. It
-/// plays as the stitched equirectangular picture so it can stand in for the
-/// full-resolution clip as its proxy (the engine attaches it on import).
-pub struct LrvSource {
-    mp4: Mp4Source,
-    info: MediaInfo,
-    /// The calibration scaled to the decoded circle, in the trailer's sensor order
-    /// (lens 0 = front = the frame's *right* half here, lens 1 = rear = the left).
-    lenses: [filmcraft_insta360::Lens; 2],
-    /// The square circle size within the frame (half its width).
-    circle: u32,
-    /// The baked remap, made on the first stitched frame (baking is ~100 ms).
-    stitch: Mutex<Option<(BakeKey, Arc<Stitch>)>>,
-    /// The turn every ray takes before the lens rotations, so the picture stands level: one
-    /// attitude for a still proxy, one per frame for a take. See [`Level`].
-    level: Level,
-    /// This source's seam history (the bake is shared, the history is not).
-    seam: stitch::SeamState,
-}
-
-impl LrvSource {
-    pub fn open(name: &str, reader: filmcraft_media::SharedReader) -> crate::Result<Self> {
-        Self::open_levelled(name, reader, Levelling::default(), AxisMap::default())
-    }
-
-    /// As [`LrvSource::open`], with the attitude tier and the mounting decided: see
-    /// [`InsvSource::open_levelled`] for why a caller switches either.
-    pub fn open_levelled(name: &str, reader: filmcraft_media::SharedReader, levelling: Levelling, axes: AxisMap) -> crate::Result<Self> {
-        let mp4 = Mp4Source::open_reader(name, reader.clone())?;
-        let meta = filmcraft_insta360::parse(&Src(reader.clone())).map_err(|e| CodecError::Container(e.to_string()))?;
-        if mp4.video_tracks().len() != 1 {
-            return Err(CodecError::Unsupported("not a single-track LRV".into()));
-        }
-        let Some(v) = mp4.info().video.clone() else {
-            return Err(CodecError::Unsupported("LRV without a video stream".into()));
-        };
-        // the two circles fill the frame side by side: square, half its width each
-        let Some(circle) = v.width.checked_div(2) else { return Err(CodecError::Unsupported("LRV frame too small".into())) };
-        if circle < 8 || v.width % 2 != 0 || circle != v.height {
-            return Err(CodecError::Unsupported("LRV frame is not a side-by-side circle pair".into()));
-        }
-        // without the trailer's calibration there is no projection to stitch by, and the
-        // file is just a plain MP4: leave it to the MP4 opener
-        let Some(lenses) = meta.as_ref().and_then(|m| m.lenses).and_then(|[l0, l1]| Some([l0.scale_to_circle(0, circle)?, l1.scale_to_circle(1, circle)?]))
-        else {
-            return Err(CodecError::Unsupported("LRV without a usable calibration".into()));
-        };
-        let (w, h) = stitch::equirect_size(circle);
-        let mut video = v.clone();
-        let mut info = mp4.info().clone();
-        video.width = w;
-        video.height = h;
-        info.video = Some(video);
-        info.container = match meta.as_ref().and_then(|m| m.model.as_deref()) {
-            Some(model) => format!("Insta360 LRV ({model})"),
-            None => "Insta360 LRV".into(),
-        };
-        let level = meta.as_ref().map(|m| Level::read(m.samples(), levelling, axes)).unwrap_or_default();
-        Ok(Self { mp4, info, lenses, circle, level, stitch: Mutex::new(None), seam: stitch::SeamState::new() })
-    }
-}
-
-impl MediaSource for LrvSource {
-    fn info(&self) -> &MediaInfo {
-        &self.info
-    }
-
-    fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
-        let t = req.time.max(Tick::ZERO);
-        let f = self.mp4.video_frame_at(t)?;
-        // the frame's halves are reversed relative to the calibration's sensor order:
-        // the left circle is the rear lens, the right one the front
-        let (cw, ch) = (f.width as usize, f.height as usize);
-        let Some(circle) = cw.checked_div(2) else { return Err(MediaError::Decode("LRV frame too small".into())) };
-        if circle != ch {
-            return Err(MediaError::Decode("LRV frame is not a circle pair".into()));
-        }
-        let rear = f.cropped(Region { x: 0, y: 0, w: circle, h: ch });
-        let front = f.cropped(Region { x: circle, y: 0, w: circle, h: ch });
-        let (ew, eh) = self.info.video.as_ref().map(|v| (v.width, v.height)).unwrap_or((0, 0));
-        let attitude = self.level.attitude_at(t);
-        stitch_pair(&self.stitch, &self.seam, bake_key(&self.lenses, self.circle, (ew, eh), attitude, front.chroma()), &front, &rear)
-    }
-
-    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
-        self.mp4.audio(start, frames, sample_rate)
-    }
-
-    fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
-        self.mp4.audio_stream(stream, start, frames, sample_rate)
-    }
-}
-
-impl MediaSource for InsvSource {
-    fn info(&self) -> &MediaInfo {
-        &self.info
-    }
-
-    fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
-        let t = req.time.max(Tick::ZERO);
-        let left = self.mp4.video_frame_at(t)?;
-        let right = self.second_frame(t)?;
-        match self.layout {
-            InsvLayout::Equirect => self.stitch_frames(&left, &right, t),
-            InsvLayout::SideBySide => hstack(&left, &right).ok_or_else(|| MediaError::Decode("dual-fisheye frames do not stack".into())),
-        }
-    }
-
-    fn audio(&self, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
-        self.mp4.audio(start, frames, sample_rate)
-    }
-
-    fn audio_stream(&self, stream: usize, start: i64, frames: usize, sample_rate: u32) -> Result<AudioBuffer, MediaError> {
-        self.mp4.audio_stream(stream, start, frames, sample_rate)
-    }
-}
-
-/// Two same-height frames side by side: planar for planar (lossless) when the
-/// join is chroma-aligned, RGBA otherwise.
-fn hstack(a: &VideoFrame, b: &VideoFrame) -> Option<Arc<VideoFrame>> {
-    if a.height != b.height || a.width == 0 || b.width == 0 {
-        return None;
-    }
-    let (w, h) = (a.width.checked_add(b.width)?, a.height);
-    let (wu, hu) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
-    let (au, bu) = (usize::try_from(a.width).ok()?, usize::try_from(b.width).ok()?);
-    let out = match (&a.data, &b.data) {
-        (PixelData::Yuv8 { planes: pa, chroma: ca, .. }, PixelData::Yuv8 { planes: pb, chroma: cb, .. }) if ca == cb && chroma_join_ok(wu, hu, au, *ca) => {
-            let (sw, sh) = ca.shifts();
-            let mut planes = Vec::new();
-            for (i, (x, y)) in pa.iter().zip(pb.iter()).enumerate() {
-                // luma (plane 0) is full size; chroma is subsampled by the format's shifts
-                let (sw, sh) = if i == 0 { (0, 0) } else { (sw, sh) };
-                let (iw, ih) = (wu >> sw, hu >> sh);
-                let (aw, bw) = (au >> sw, bu >> sw);
-                let mut o = vec![0u8; iw.checked_mul(ih)?];
-                for r in 0..ih {
-                    let (ra, rb) = (x.get(r * aw..r * aw + aw)?, y.get(r * bw..r * bw + bw)?);
-                    let row = r.checked_mul(iw)?;
-                    o[row..row + aw].copy_from_slice(ra);
-                    o[row + aw..row + iw].copy_from_slice(rb);
-                }
-                planes.push(Arc::new(o));
-            }
-            let [y, u, v] = <[Arc<Vec<u8>>; 3]>::try_from(planes).ok()?;
-            VideoFrame { width: w, height: h, data: PixelData::Yuv8 { planes: [y, u, v], chroma: *ca, alpha: None }, color: a.color, par: (1, 1), pts: a.pts }
-        }
-        _ => {
-            let (ra, rb) = (a.to_rgba8(), b.to_rgba8());
-            let (aw, bw) = (au * 4, bu * 4);
-            let mut o = vec![0u8; wu.checked_mul(hu)?.checked_mul(4)?];
-            for r in 0..hu {
-                let (sa, sb) = (r * aw, r * bw);
-                let row = r * wu * 4;
-                let (da, db) = (row, row + aw);
-                o[da..db].copy_from_slice(ra.get(sa..sa + aw)?);
-                o[db..db + bw].copy_from_slice(rb.get(sb..sb + bw)?);
-            }
-            VideoFrame::rgba8(w, h, o)
-        }
+/// As [`open_lrv`], with the attitude tier and the mounting decided: see
+/// [`open_insv_levelled`] for why a caller switches either.
+pub fn open_lrv_levelled(name: &str, reader: filmcraft_media::SharedReader, levelling: Levelling, axes: AxisMap) -> crate::Result<LrvSource> {
+    let mp4 = Mp4Source::open_reader(name, reader.clone())?;
+    let meta = filmcraft_insta360::parse(&Src(reader)).map_err(|e| CodecError::Container(e.to_string()))?;
+    let container = match meta.as_ref().and_then(|m| m.model.as_deref()) {
+        Some(model) => format!("Insta360 LRV ({model})"),
+        None => "Insta360 LRV".into(),
     };
-    Some(Arc::new(out.with_pts(a.pts)))
-}
-
-/// Whether the planar `hstack` can copy chroma exactly: on every axis the
-/// format subsamples, a half width must divide evenly into whole chroma columns,
-/// so the halves' `width >> shift` equals each source's true (rounding-up) chroma
-/// width and the two together fill the joined row, and the joined height must
-/// divide evenly into whole chroma ROWS, or the `height >> shift` the copy spans
-/// would leave the last two luma picture rows of the output without a chroma row
-/// of their own. Odd sizes fall through to the RGBA path instead of panicking in
-/// `copy_from_slice` (width) or emitting a short plane (height).
-fn chroma_join_ok(wu: usize, hu: usize, au: usize, chroma: Chroma) -> bool {
-    let (sx, sy) = chroma.shifts();
-    (sx == 0 || (wu & 1 == 0 && au & 1 == 0)) && (sy == 0 || (wu & 1 == 0 && hu & 1 == 0))
+    let level = meta.as_ref().map(|m| level_of(m.samples(), levelling, axes)).unwrap_or_default();
+    Ok(CirclePairFisheye::new(mp4, |circle| lenses_for(meta.as_ref(), circle), FrontHalf::Right, container)?.with_level(level))
 }
 
 /// INSV files are named by the camera (`VID_…_.insv`); the extension is the cheap gate
@@ -623,7 +277,7 @@ pub fn opener(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource, Media
         return None;
     }
     let r: filmcraft_media::SharedReader = Arc::new(filmcraft_media::reader::MemReader(bytes));
-    match InsvSource::open(name, r) {
+    match open_insv(name, r) {
         Ok(s) => Some(Ok(Arc::new(s) as SharedSource)),
         // not the dual-fisheye layout after all: let the MP4 opener take it
         Err(CodecError::Unsupported(_)) => None,
@@ -649,9 +303,9 @@ pub fn open_levelling(name: &str, reader: &filmcraft_media::SharedReader, levell
     // The two containers differ only in how their circles are laid out, so the same shape opens
     // either and hands back a source.
     let opened: crate::Result<SharedSource> = if lrv {
-        LrvSource::open_levelled(name, reader.clone(), levelling, axes).map(|s| Arc::new(s) as SharedSource)
+        open_lrv_levelled(name, reader.clone(), levelling, axes).map(|s| Arc::new(s) as SharedSource)
     } else {
-        InsvSource::open_levelled(name, reader.clone(), levelling, axes).map(|s| Arc::new(s) as SharedSource)
+        open_insv_levelled(name, reader.clone(), levelling, axes).map(|s| Arc::new(s) as SharedSource)
     };
     match opened {
         Ok(s) => Some(Ok(s)),
@@ -665,7 +319,7 @@ pub fn open_levelling(name: &str, reader: &filmcraft_media::SharedReader, levell
 /// source holds its [`Level`] and pays for the track once instead of per frame.
 #[must_use]
 pub fn frame_attitude(stream: &filmcraft_insta360::SampleStream, t: Tick, axes: AxisMap) -> Orientation {
-    Level::read(stream, Levelling::PerFrame, axes).attitude_at(t)
+    level_of(stream, Levelling::PerFrame, axes).attitude_at(t)
 }
 
 pub fn reader_opener(name: &str, head: &[u8], reader: &filmcraft_media::SharedReader) -> Option<Result<SharedSource, MediaError>> {
@@ -682,7 +336,7 @@ pub fn reader_opener(name: &str, head: &[u8], reader: &filmcraft_media::SharedRe
     if !has_trailer(&tail) {
         return None;
     }
-    match InsvSource::open(name, reader.clone()) {
+    match open_insv(name, reader.clone()) {
         Ok(s) => Some(Ok(Arc::new(s) as SharedSource)),
         Err(CodecError::Unsupported(_)) => None,
         Err(e) => Some(Err(e.into())),
@@ -697,7 +351,7 @@ pub fn lrv_opener(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSource, M
         return None;
     }
     let r: filmcraft_media::SharedReader = Arc::new(filmcraft_media::reader::MemReader(bytes));
-    match LrvSource::open(name, r) {
+    match open_lrv(name, r) {
         Ok(s) => Some(Ok(Arc::new(s) as SharedSource)),
         // not the circle-pair layout after all: let the MP4 opener take it
         Err(CodecError::Unsupported(_)) => None,
@@ -717,7 +371,7 @@ pub fn lrv_reader_opener(name: &str, head: &[u8], reader: &filmcraft_media::Shar
     if !has_trailer(&tail) {
         return None;
     }
-    match LrvSource::open(name, reader.clone()) {
+    match open_lrv(name, reader.clone()) {
         Ok(s) => Some(Ok(Arc::new(s) as SharedSource)),
         Err(CodecError::Unsupported(_)) => None,
         Err(e) => Some(Err(e.into())),
@@ -812,13 +466,7 @@ pub fn synthetic_insv(first_part: Option<&str>, frames: u32, flip: bool) -> Resu
 /// right, or swapped with `flip`.
 #[doc(hidden)]
 pub fn synthetic_insv_circles(first_part: Option<&str>, frames: u32, flip: bool, w: u32, h: u32) -> Result<Vec<u8>, String> {
-    use filmcraft_isobmff::Brand;
-    use filmcraft_isobmff::FourCc;
-    use filmcraft_isobmff::Mp4Writer;
-    use filmcraft_isobmff::SampleEntry;
-    use filmcraft_isobmff::TrackConfig;
-    use filmcraft_isobmff::WriteSample;
-    use filmcraft_isobmff::WriterOptions;
+    use filmcraft_isobmff::{Brand, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
     let (a, b) = (circle_frame(w, h, !flip)?, circle_frame(w, h, flip)?);
     let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).map_err(|e| e.to_string())?;
@@ -847,13 +495,7 @@ pub fn synthetic_insv_circles(first_part: Option<&str>, frames: u32, flip: bool,
 /// while still checking they show the same layout.
 #[doc(hidden)]
 pub fn synthetic_lrv(first_part: Option<&str>, frames: u32, flip: bool) -> Result<Vec<u8>, String> {
-    use filmcraft_isobmff::Brand;
-    use filmcraft_isobmff::FourCc;
-    use filmcraft_isobmff::Mp4Writer;
-    use filmcraft_isobmff::SampleEntry;
-    use filmcraft_isobmff::TrackConfig;
-    use filmcraft_isobmff::WriteSample;
-    use filmcraft_isobmff::WriterOptions;
+    use filmcraft_isobmff::{Brand, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
     let c = 64u32;
     let (rear, front) = (lrv_circle(c, flip)?, lrv_circle(c, !flip)?);
@@ -945,9 +587,8 @@ fn varint_bytes(mut v: u64) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use filmcraft_frame::Chroma;
-
     use super::*;
+    use filmcraft_frame::Chroma;
 
     #[test]
     fn name_gate_is_case_insensitive() {
@@ -1125,13 +766,7 @@ mod tests {
     /// One LRV frame with the front (right) circle carrying a bright centre patch and
     /// the rear (left) circle plain, for the orientation test.
     fn synthetic_lrv_front_bright(_bright: bool) -> Result<Vec<u8>, String> {
-        use filmcraft_isobmff::Brand;
-        use filmcraft_isobmff::FourCc;
-        use filmcraft_isobmff::Mp4Writer;
-        use filmcraft_isobmff::SampleEntry;
-        use filmcraft_isobmff::TrackConfig;
-        use filmcraft_isobmff::WriteSample;
-        use filmcraft_isobmff::WriterOptions;
+        use filmcraft_isobmff::{Brand, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
         let c = 64u32;
         let mut fr = craft_video::prores::Frame::new(c * 2, c, craft_video::prores::ChromaFormat::Yuv422, 10, false).map_err(|e| e.to_string())?;
@@ -1226,7 +861,7 @@ fn shared_bakes_keep_seam_history_per_source() {
     let (slot_a, seam_a) = (Mutex::new(None), stitch::SeamState::new());
     let (slot_b, seam_b) = (Mutex::new(None), stitch::SeamState::new());
     let st = |slot: &Mutex<Option<(BakeKey, Arc<Stitch>)>>, seam: &stitch::SeamState, f: &VideoFrame, r: &VideoFrame| {
-        stitch_pair(slot, seam, bake_key(&lenses, c as u32, (w as u32, h as u32), Orientation::IDENTITY, f.chroma()), f, r).expect("stitch")
+        stitch_pair(slot, seam, bake_key(&fisheye_pair(lenses), c as u32, (w as u32, h as u32), Orientation::IDENTITY, f.chroma()), f, r).expect("stitch")
     };
     let a_front = bar(205);
     let (a0, a1) = (bar(209), bar(210));
@@ -1249,8 +884,7 @@ fn shared_bakes_keep_seam_history_per_source() {
 
 #[test]
 fn reader_opener_reports_a_trailer_still_fetching() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let bytes: Arc<[u8]> = synthetic_insv(None, 2, false).expect("build").into();
     struct HeadOnly(Arc<[u8]>, AtomicBool);
     impl filmcraft_media::reader::ByteReader for HeadOnly {
@@ -1327,8 +961,8 @@ fn spanned_parts_share_one_bake() {
     let (l, r) = (frame(true), frame(false));
     let (slot_a, slot_b) = (Mutex::new(None), Mutex::new(None));
     let (seam_a, seam_b) = (stitch::SeamState::new(), stitch::SeamState::new());
-    assert!(stitch_pair(&slot_a, &seam_a, bake_key(&lenses, 64, (96, 48), Orientation::IDENTITY, l.chroma()), &l, &r).is_ok());
-    assert!(stitch_pair(&slot_b, &seam_b, bake_key(&lenses, 64, (96, 48), Orientation::IDENTITY, r.chroma()), &r, &l).is_ok());
+    assert!(stitch_pair(&slot_a, &seam_a, bake_key(&fisheye_pair(lenses), 64, (96, 48), Orientation::IDENTITY, l.chroma()), &l, &r).is_ok());
+    assert!(stitch_pair(&slot_b, &seam_b, bake_key(&fisheye_pair(lenses), 64, (96, 48), Orientation::IDENTITY, r.chroma()), &r, &l).is_ok());
     let sa = slot_a.lock().unwrap().as_ref().unwrap().1.clone();
     let sb = slot_b.lock().unwrap().as_ref().unwrap().1.clone();
     assert!(Arc::ptr_eq(&sa, &sb), "the second stitch re-baked the ~240 MB remap the first already had");
@@ -1383,7 +1017,7 @@ mod level_tests {
         // of its own number. All three bake the plain calibration frame.
         let empty = filmcraft_insta360::SampleStream::default();
         for levelling in [Levelling::Settled, Levelling::PerFrame, Levelling::Off] {
-            assert_eq!(Level::read(&empty, levelling, AxisMap::default()).attitude_at(Tick::ZERO), Orientation::IDENTITY, "{levelling:?} turned an empty file");
+            assert_eq!(level_of(&empty, levelling, AxisMap::default()).attitude_at(Tick::ZERO), Orientation::IDENTITY, "{levelling:?} turned an empty file");
         }
     }
 }

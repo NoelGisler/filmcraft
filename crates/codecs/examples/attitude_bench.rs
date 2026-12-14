@@ -74,7 +74,15 @@ fn main() {
 }
 
 fn bake(lenses: &[Lens; 2], circle: u32, w: u32, h: u32, a: &Orientation) -> bool {
-    Stitch::bake_turned(lenses, circle, usize::try_from(w).expect("a test's width"), usize::try_from(h).expect("a test's height"), Chroma::C420, a).is_some()
+    Stitch::bake_turned(
+        &filmcraft_codecs::insta360::fisheye_pair(*lenses),
+        circle,
+        usize::try_from(w).expect("a test's width"),
+        usize::try_from(h).expect("a test's height"),
+        Chroma::C420,
+        a,
+    )
+    .is_some()
 }
 
 fn time(f: impl FnOnce() -> bool) -> f64 {

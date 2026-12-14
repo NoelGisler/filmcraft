@@ -167,8 +167,15 @@ fn stitch_photo(
     attitude: filmcraft_codecs::gyro::Orientation,
 ) -> Result<Vec<u8>, String> {
     // The apply path converts RGBA frames to 4:2:0 planes internally, so bake for 4:2:0 rather than trusting `left.chroma()`.
-    let stitch = filmcraft_codecs::stitch::Stitch::bake_turned(lenses, circle as u32, w, h, filmcraft_frame::Chroma::C420, &attitude)
-        .ok_or("bake refused the geometry")?;
+    let stitch = filmcraft_codecs::stitch::Stitch::bake_turned(
+        &filmcraft_codecs::insta360::fisheye_pair(*lenses),
+        circle as u32,
+        w,
+        h,
+        filmcraft_frame::Chroma::C420,
+        &attitude,
+    )
+    .ok_or("bake refused the geometry")?;
     let out = stitch.apply(&filmcraft_codecs::stitch::SeamState::new(), left, right).map(|f| f.luma8());
     out.ok_or_else(|| {
         format!(

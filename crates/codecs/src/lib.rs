@@ -31,6 +31,7 @@
 pub mod apv;
 pub mod audio;
 pub mod avi;
+pub mod dual_fisheye;
 pub mod gop;
 pub mod gyro;
 pub mod hw;
@@ -53,6 +54,7 @@ use std::sync::{Arc, RwLock};
 pub use apv::ApvSource;
 pub use audio::AudioFileSource;
 pub use avi::AviSource;
+pub use dual_fisheye::{CirclePairFisheye, DualTrackFisheye, FisheyeLayout, FrontHalf};
 pub use gop::{FRAME_BUDGET, GopStats, active_frame_budget, cached_bytes, clamp_frame_budgets, gop_stats, live_decoders, release_idle, set_frame_budget};
 pub use gyro::{Orientation, Poses};
 pub use insta360::{InsvSource, LrvSource};
