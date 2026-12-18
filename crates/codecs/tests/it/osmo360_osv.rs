@@ -78,13 +78,10 @@ fn real_osv_and_lrf_stitch_to_equirect() {
 fn the_attitude_turns_in_proportion_between_samples() {
     use filmcraft_codecs::dual_fisheye::AttitudeTrack;
     use filmcraft_time::Tick;
-    let about_y = |deg: f64| {
-        let (s, c) = deg.to_radians().sin_cos();
-        [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
-    };
+    let about_y = |deg: f64| filmcraft_codecs::gyro::Orientation::from_rotation_vector([0.0, deg.to_radians(), 0.0]);
     let track = AttitudeTrack::new(vec![(Tick::from_seconds_f64(1.0), about_y(10.0)), (Tick::ZERO, about_y(0.0))]);
     let angle = |t: f64| {
-        let m = track.at(Tick::from_seconds_f64(t)).expect("attitude");
+        let m = track.at(Tick::from_seconds_f64(t)).expect("attitude").matrix();
         m[0][2].atan2(m[0][0]).to_degrees()
     };
     let (a, b, c) = (angle(0.25), angle(0.5), angle(0.75));

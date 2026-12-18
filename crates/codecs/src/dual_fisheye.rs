@@ -356,7 +356,7 @@ struct Attitude {
 
 impl Attitude {
     fn at(&self, mp4: &Mp4Source, t: Tick) -> Option<[[f64; 3]; 3]> {
-        self.track(mp4)?.at(t)
+        self.track(mp4)?.at(t).map(Orientation::matrix)
     }
 
     fn track(&self, mp4: &Mp4Source) -> Option<&AttitudeTrack> {
@@ -367,18 +367,18 @@ impl Attitude {
 
 /// Where the camera faced over a recording: one rotation per sample of its gyroscope record,
 /// in media time, each taking the stitched sphere's directions into a fixed world frame (see
-/// [`MediaSource::camera_attitude`]).
+/// [`MediaSource::camera_attitude`], which gives it as a matrix).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AttitudeTrack {
     times: Vec<Tick>,
-    rotations: Vec<[[f64; 3]; 3]>,
+    rotations: Vec<Orientation>,
     /// Which way is up in the record's world, when the camera said (its accelerometer).
     up: Option<[f64; 3]>,
 }
 
 impl AttitudeTrack {
     /// The record from `(time, rotation)` samples, in any order.
-    pub fn new(mut samples: Vec<(Tick, [[f64; 3]; 3])>) -> Self {
+    pub fn new(mut samples: Vec<(Tick, Orientation)>) -> Self {
         samples.sort_by_key(|s| s.0);
         let (times, rotations) = samples.into_iter().unzip();
         Self { times, rotations, up: None }
@@ -400,44 +400,21 @@ impl AttitudeTrack {
     /// taken in proportion (the camera writes one per frame, and a frame shown between them, or a
     /// smoothing window that does not fall on them, must not snap to the nearer one). Held at
     /// the first and last sample outside the record; None when it is empty.
-    pub fn at(&self, t: Tick) -> Option<[[f64; 3]; 3]> {
+    pub fn at(&self, t: Tick) -> Option<Orientation> {
         let i = self.times.partition_point(|&s| s <= t);
         match (i.checked_sub(1), (i < self.times.len()).then_some(i)) {
             (Some(a), Some(b)) => {
-                let (ra, rb) = (self.rotations.get(a)?, self.rotations.get(b)?);
+                let (ra, rb) = (*self.rotations.get(a)?, *self.rotations.get(b)?);
                 let (ta, tb) = (*self.times.get(a)?, *self.times.get(b)?);
                 let span = (tb - ta).0;
                 let s = if span > 0 { (t - ta).0 as f64 / span as f64 } else { 0.0 };
-                Some(turn_between(ra, rb, s.clamp(0.0, 1.0)))
+                Some(ra.blend(rb, s.clamp(0.0, 1.0)))
             }
             (Some(a), None) => self.rotations.get(a).copied(),
             (None, Some(b)) => self.rotations.get(b).copied(),
             (None, None) => None,
         }
     }
-}
-
-/// The rotation `s` of the way from `a` to `b` (0 is `a`, 1 is `b`) along the shortest turn.
-fn turn_between(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3], s: f64) -> [[f64; 3]; 3] {
-    // the turn from a to b in a's own frame, d = aᵀ b, as an axis and an angle
-    let d = |i: usize, j: usize| -> f64 { (0..3).map(|k| a[k][i] * b[k][j]).sum() };
-    let cos = ((d(0, 0) + d(1, 1) + d(2, 2) - 1.0) / 2.0).clamp(-1.0, 1.0);
-    let angle = cos.acos();
-    let axis = [d(2, 1) - d(1, 2), d(0, 2) - d(2, 0), d(1, 0) - d(0, 1)];
-    let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-    // a tiny turn is no turn (and two samples a frame apart never turn half a revolution)
-    if n <= 1e-12 || !n.is_finite() || !angle.is_finite() {
-        return if s < 0.5 { *a } else { *b };
-    }
-    let [x, y, z] = axis.map(|v| v / n);
-    let (sn, cs) = (angle * s).sin_cos();
-    let c1 = 1.0 - cs;
-    let r = [
-        [cs + x * x * c1, x * y * c1 - z * sn, x * z * c1 + y * sn],
-        [y * x * c1 + z * sn, cs + y * y * c1, y * z * c1 - x * sn],
-        [z * x * c1 - y * sn, z * y * c1 + x * sn, cs + z * z * c1],
-    ];
-    crate::stitch::mat_mul(a, &r)
 }
 
 /// Stitch two circles to equirect, baking the remap once (lazily, on the first

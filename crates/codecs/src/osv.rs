@@ -18,6 +18,7 @@ use filmcraft_media::{MediaError, SharedSource};
 
 use crate::CodecError;
 use crate::dual_fisheye::{AttitudeReader, AttitudeTrack, CirclePairFisheye, DualTrackFisheye, FrontHalf};
+use crate::gyro::Orientation;
 use crate::mp4::Mp4Source;
 use crate::stitch::{FisheyeLens, FisheyeProjection};
 
@@ -102,7 +103,7 @@ fn attitude_reader(meta: Option<&filmcraft_osmo360::Meta>) -> Option<AttitudeRea
     let [front, _] = meta?.lenses?;
     let sphere_to_body = nominal(&front.rotation());
     // the quaternion takes world directions into the body; its transpose takes the body to the world
-    let to_sphere = move |q: [f64; 4]| crate::stitch::mat_mul(&transpose(&filmcraft_osmo360::Lens { orientation: q, ..front }.rotation()), &sphere_to_body);
+    let to_sphere = move |q: [f64; 4]| sphere_attitude(q, &sphere_to_body);
     Some(Box::new(move |mp4: &Mp4Source| {
         let ti = meta_track(mp4)?;
         let track = mp4.file.tracks.get(ti)?;
@@ -124,8 +125,16 @@ fn attitude_reader(meta: Option<&filmcraft_osmo360::Meta>) -> Option<AttitudeRea
             Some(stream) => stream.into_iter().map(|(t, q)| (filmcraft_time::Tick::from_rational(t, 1, 1_000_000), to_sphere(q))).collect::<Vec<_>>(),
             None => frames.iter().filter_map(|(t, m)| Some((filmcraft_time::Tick::from_rational(*t, 1, 1_000_000), to_sphere(m.attitude?)))).collect(),
         };
-        (!samples.is_empty()).then(|| AttitudeTrack::new(samples).with_up(world_up(&frames, &to_sphere, &sphere_to_body)))
+        (!samples.is_empty()).then(|| AttitudeTrack::new(samples).with_up(world_up(&frames, &|q| to_sphere(q).matrix(), &sphere_to_body)))
     }))
+}
+
+/// The camera's attitude quaternion `q` (`[x, y, z, w]`, taking world directions into the body)
+/// as the turn taking the stitched sphere's directions into the world: back out of the body by
+/// `q`'s inverse, after the sphere's own mount in the body (`sphere_to_body`, a rotation).
+fn sphere_attitude(q: [f64; 4], sphere_to_body: &[[f64; 3]; 3]) -> Orientation {
+    let [x, y, z, w] = q;
+    Orientation([w, x, y, z]).inverse().then(Orientation::from_basis(transpose(sphere_to_body)))
 }
 
 /// Which way is up in the record's world: each frame's accelerometer reading (gravity, give or
@@ -344,6 +353,26 @@ mod tests {
     fn q(deg: f64) -> [f64; 4] {
         let (s, c) = (deg.to_radians() / 2.0).sin_cos();
         [s, 0.0, 0.0, c]
+    }
+
+    /// The attitude as a quaternion turns the sphere the way the camera's matrix form does: the
+    /// body's rotation transposed, after the sphere's mount in the body.
+    #[test]
+    fn the_sphere_attitude_matches_the_cameras_matrix() {
+        let n = (0.1f64 * 0.1 + 0.3 * 0.3 + 0.2 * 0.2 + 0.92 * 0.92).sqrt();
+        let q = [0.1 / n, -0.3 / n, 0.2 / n, 0.92 / n];
+        let [x, y, z, w] = q;
+        let body = [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ];
+        for mount in [[[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]]] {
+            let want = crate::stitch::mat_mul(&transpose(&body), &mount);
+            let got = sphere_attitude(q, &mount).matrix();
+            let off = (0..9).map(|k| (want[k / 3][k % 3] - got[k / 3][k % 3]).abs()).fold(0.0, f64::max);
+            assert!(off < 1e-12, "{mount:?}: {got:?} against {want:?}");
+        }
     }
 
     /// Up is the accelerometer's axis, whichever way round the accelerometer reports gravity:

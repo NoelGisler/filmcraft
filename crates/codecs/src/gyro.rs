@@ -45,7 +45,7 @@ impl Orientation {
     /// The blend of two nearby orientations at fraction `t`, renormalised; sign-safe against the
     /// double cover, so interpolated headings cannot flip for free.
     #[must_use]
-    fn blend(self, other: Orientation, t: f64) -> Orientation {
+    pub(crate) fn blend(self, other: Orientation, t: f64) -> Orientation {
         let flip = if self.dot(other) < 0.0 { -1.0 } else { 1.0 };
         let mut q = [0.0; 4];
         for (o, (a, b)) in q.iter_mut().zip(self.0.iter().zip(other.0)) {
