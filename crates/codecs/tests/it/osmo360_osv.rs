@@ -52,6 +52,11 @@ fn real_osv_and_lrf_stitch_to_equirect() {
     };
     let main = open(&osv);
     check_stitched(&main, "OSV");
+    // a monitor's half-resolution request stitches at a smaller size that still covers it
+    let v = main.info().video.clone().expect("video");
+    let half = main.video_frame(FrameRequest { time: Default::default(), scale: 0.5 }).expect("half frame");
+    assert!(half.width < v.width && half.width * 2 >= v.width, "{} wide for half of {}", half.width, v.width);
+    assert_eq!(half.width, half.height * 2, "still 2:1");
     assert!(main.info().has_audio());
     if let Some(lrf) = file("FILMCRAFT_LRF") {
         let proxy = open(&lrf);

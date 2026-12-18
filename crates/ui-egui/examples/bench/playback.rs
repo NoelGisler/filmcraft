@@ -743,7 +743,7 @@ fn parse_args() -> Args {
             "--json" => a.json = it.next(),
             "--help" | "-h" => {
                 println!(
-                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,insta360,after-preview,seek-storm] [--res full,half] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--noproxy] [--repeat N] [--json out.json]"
+                    "bench_playback [--scenario h264-1080,stack3,stack3-blend,stack3-fx,h264-2160,hevc-2160,vp9-2160,av1-2160,demo,insta360,reframe360,after-preview,seek-storm] [--res full,half] [--cpu|--gpu] [--seconds 8] [--refresh 60] [--workers N] [--noproxy] [--repeat N] [--json out.json]"
                 );
                 std::process::exit(0);
             }
@@ -868,6 +868,32 @@ pub fn scenario_session(name: &str) -> Option<(Session, ItemId)> {
             };
             build_sequence(&mut s, w, h, &[(a, 100.0, None, 0.0, 100.0)], &[], 60.0)
         }
+        // The same footage re-cut the way a 360 edit plays it: a 1920x1080 sequence over the
+        // stitched clip with Sphere Reframe (Sequence Frame, Stabilize on), so the bench times
+        // the stitch, the re-cut and the attitude smoothing together.
+        "reframe360" => {
+            let path = std::env::var_os("FILMCRAFT_INSV").map(std::path::PathBuf::from).filter(|p| p.is_file())?;
+            let a = import(&mut s, &path);
+            let seq = build_sequence(&mut s, 1920, 1080, &[(a, 100.0, None, 0.0, 100.0)], &["vr_insta360_reframe"], 60.0);
+            s.edit("reframe settings", |p: &mut Project, _| {
+                let e = p
+                    .sequence_mut(seq)
+                    .and_then(|q| q.video_tracks.first_mut())
+                    .and_then(|t| t.items.first_mut())
+                    .and_then(|i| i.effects.iter_mut().find(|e| e.effect == "vr_insta360_reframe"));
+                if let Some(e) = e {
+                    if let Some(p) = e.params.get_mut("resolution") {
+                        p.value = ParamValue::Choice(10);
+                    }
+                    if let Some(p) = e.params.get_mut("stabilize") {
+                        p.value = ParamValue::Bool(true);
+                    }
+                }
+                Ok(())
+            })
+            .ok()?;
+            seq
+        }
         _ => {
             eprintln!("unknown scenario {name}");
             return None;
@@ -902,8 +928,8 @@ pub fn cli_main() {
             let Some((mut s, seq)) = scenario_session(name) else {
                 println!(
                     "{name}: skipped (fixtures unavailable{}; is ffmpeg{} installed?)",
-                    if name == "insta360" { ", or FILMCRAFT_INSV unset" } else { "" },
-                    if name == "insta360" { " and the env var points at an .insv" } else { "" }
+                    if name == "insta360" || name == "reframe360" { ", or FILMCRAFT_INSV unset" } else { "" },
+                    if name == "insta360" || name == "reframe360" { " and the env var points at an .insv" } else { "" }
                 );
                 continue;
             };
@@ -923,6 +949,7 @@ pub fn cli_main() {
                 let path = if display.gpu.is_some() { "gpu" } else { "cpu" };
                 let tag = |l: &str| if args.repeat > 1 { format!("{name} {res_name} {l} #{}", rep_i + 1) } else { format!("{name} {res_name} {l}") };
                 let mut reports = Vec::new();
+                let hw0 = filmcraft_codecs::hw::hw_stats();
                 match name.as_str() {
                     "seek-storm" => {
                         let mut r = bench.seek_storm(&s, seq, &mut display, *scale, 40, Duration::from_millis(150));
@@ -950,6 +977,15 @@ pub fn cli_main() {
                     print_row(r, fps);
                     out.push(to_json(r, name, res_name, path));
                 }
+                // whether the OS hardware decoders took the streams (all zero when none is registered)
+                let hw = filmcraft_codecs::hw::hw_stats();
+                println!(
+                    "  hardware decode: {} pictures, {} sessions, {} streams declined, {} fallbacks",
+                    hw.frames - hw0.frames,
+                    hw.sessions - hw0.sessions,
+                    hw.declined - hw0.declined,
+                    hw.fallbacks - hw0.fallbacks
+                );
             }
         }
     }
